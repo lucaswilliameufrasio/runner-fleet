@@ -22,6 +22,26 @@
  let state: Row = data.state ?? {};
  let settings: Row = data.settings ?? {};
  let loadError = data.loadError ?? '';
+ let sessionReady = false;
+ function takeLoad(loaded: PanelData) {
+  if (sessionReady) {
+    return;
+  }
+  if (typeof loaded.loadError === 'string' && loaded.loadError !== '') {
+    loadError = loaded.loadError;
+  }
+  if (!loaded.auth || typeof loaded.auth.authenticated !== 'boolean') {
+    return;
+  }
+  sessionReady = true;
+  auth = loaded.auth;
+  state = loaded.state ?? {};
+  settings = loaded.settings ?? {};
+  if (typeof loaded.loadError !== 'string' || loaded.loadError === '') {
+    loadError = '';
+  }
+ }
+ $: takeLoad(data);
  let events: EventSource | undefined;
  let audit:Row[]=[];let search='';let busy=false;let error='';let success='';let live=false;let afterElevation:(()=>Promise<void>)|null=null;let showOTP=false;let confirmText='';let confirmRun:(()=>void)|null=null;let updateFor='';let updateURL='';let successTimer=0;
  let email='';let password='';let otp='';let code='';let loginMode='';let elevatedPassword='';let elevatedOTP='';let elevation=false;let editor:Row={};let form='';let editID='';let json='';let enrollment:Row|null=null;let appID='';let appKey='';let webhookSecret='';let groupName='Fleet';let groupOrganization='';let groupRepos:number[]=[];let sshHost='';let sshUser='';let sshKey='';let rootPassword='';let fingerprint='';let machineName='';let backupRetention=30;let backupInterval=24;let backupPassword='';let backupAccess='';let backupSecret='';let backupEndpoint='';let backupBucket='';let recoveryCodes:string[]=[];let totpSecret='';let migrationPreview:Row|null=null;let workflowID='';let jobID='';let migrationLabels='self-hosted,linux,x64';let migrationRoute='';let logs='';let selectedInstallation=0;let routeName='Ordem principal';let routeStops:RouteStop[]=[];let selectedRoute='';let routeMachine='';let hostedLabel='ubuntu-latest';let pastedWorkflow='';let pastedJob='';let pastedJobs:Row[]=[];let pastedAfter='';let agentCommand='';let giteaName='fleet-1';let giteaToken='';let giteaLabels='ubuntu-latest,linux';let giteaVersion='';let giteaShaAmd64='';let giteaShaArm64='';let giteaMachine='';const routeLine='runs-on: ${{ fromJSON(needs.fleet.outputs.runner) }}';
@@ -47,8 +67,155 @@
  const intro:Record<string,string>={overview:'O que está no ar e qual é o próximo passo.',repositories:'O que a GitHub App enxerga.',workflows:'A ordem que o trabalho consulta e o YAML já ajustado.',machines:'Onde o runner está instalado.',pools:'Quais máquinas podem receber o trabalho de cada repositório.',jobs:'Execuções vistas no GitHub.',alerts:'O que precisa de atenção.',audit:'Quem fez, de onde e como.',settings:'GitHub, Gitea, conta, retenção e cópia de segurança.'};
  function archLabel(arch:unknown){if(arch==='amd64')return 'Linux x64';if(arch==='arm64')return 'Linux ARM64';return String(arch||'');}
  const rows=(kind:string):Row[]=>state[kind]||[];
- const filtered=(kind:string)=>rows(kind).filter(r=>searchText(r).toLowerCase().includes(search.toLowerCase()));
- const active=()=>rows('instances').filter(v=>!['removed','failed'].includes(v.state));
+ function listOf(current: Row, kind: string): Row[] {
+  const value = current[kind];
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  const items: Row[] = [];
+  for (const item of value) {
+    if (isRecord(item)) {
+      items.push(item);
+    }
+  }
+  return items;
+ }
+ function matchesSearch(item: Row, query: string): boolean {
+  return searchText(item).toLowerCase().includes(query.toLowerCase());
+ }
+ function countActive(current: Row): number {
+  let count = 0;
+  for (const instance of listOf(current, 'instances')) {
+    if (instance.state !== 'removed' && instance.state !== 'failed') {
+      count += 1;
+    }
+  }
+  return count;
+ }
+ function countsByPool(current: Row): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const instance of listOf(current, 'instances')) {
+    if (instance.state === 'removed' || instance.state === 'failed') {
+      continue;
+    }
+    const key = String(instance.pool ?? '');
+    counts[key] = (counts[key] ?? 0) + 1;
+  }
+  return counts;
+ }
+ function previewSpots(current: Row): { counts: Record<string, number>; launches: Row[] } {
+  const counts: Record<string, number> = {};
+  const grouped = new Map<string, Row[]>();
+  for (const launch of listOf(current, 'spot_launch')) {
+    const key = String(launch.pool ?? '');
+    counts[key] = (counts[key] ?? 0) + 1;
+    const list = grouped.get(key) ?? [];
+    if (list.length < 3) {
+      list.push(launch);
+      grouped.set(key, list);
+    }
+  }
+  const launches: Row[] = [];
+  for (const list of grouped.values()) {
+    for (const launch of list) {
+      launches.push(launch);
+    }
+  }
+  return { counts, launches };
+ }
+ let allMachine: Row[] = [];
+ let viewMachine: Row[] = [];
+ let allPool: Row[] = [];
+ let allInstallation: Row[] = [];
+ let allScan: Row[] = [];
+ let allRunner: Row[] = [];
+ let allGroup: Row[] = [];
+ let allRepository: Row[] = [];
+ let viewRepository: Row[] = [];
+ let allWorkflow: Row[] = [];
+ let viewWorkflow: Row[] = [];
+ let allJob: Row[] = [];
+ let viewJob: Row[] = [];
+ let allAlert: Row[] = [];
+ let allInstance: Row[] = [];
+ let viewInstance: Row[] = [];
+ let allRoute: Row[] = [];
+ let allGitea: Row[] = [];
+ let allBackup: Row[] = [];
+ let localMachine: Row[] = [];
+ let privateRepository: Row[] = [];
+ let spotPreview: Row[] = [];
+ let activeByPool: Record<string, number> = {};
+ let spotCount: Record<string, number> = {};
+ let arrivedMachines: Row[] = [];
+ let openAlerts = 0;
+ let onlineMachines = 0;
+ let queuedJobs = 0;
+ let activeReservations = 0;
+ let machineCount = 0;
+ let repositoryCount = 0;
+ let offlineSummary = '';
+ let noMachine = true;
+ let hasMachine = false;
+ let noOnline = true;
+ let noRoute = true;
+ let noRunner = true;
+ let noRepository = true;
+ let noWorkflow = true;
+ let noPool = true;
+ let noInstance = true;
+ let noJob = true;
+ let noAlert = true;
+ let noInstallation = true;
+ let noGitea = true;
+ let noLocalMachine = true;
+ let noPrivateRepository = true;
+ let noArrived = true;
+ $: allMachine = listOf(state, 'machine');
+ $: viewMachine = listOf(state, 'machine').filter((machine) => matchesSearch(machine, search));
+ $: allPool = listOf(state, 'pool');
+ $: allInstallation = listOf(state, 'installation');
+ $: allScan = listOf(state, 'scan');
+ $: allRunner = listOf(state, 'runner');
+ $: allGroup = listOf(state, 'group');
+ $: allRepository = listOf(state, 'repository');
+ $: viewRepository = listOf(state, 'repository').filter((repo) => matchesSearch(repo, search));
+ $: allWorkflow = listOf(state, 'workflow');
+ $: viewWorkflow = listOf(state, 'workflow').filter((workflow) => matchesSearch(workflow, search));
+ $: allJob = listOf(state, 'job');
+ $: viewJob = listOf(state, 'job').filter((job) => matchesSearch(job, search));
+ $: allAlert = listOf(state, 'alert');
+ $: allInstance = listOf(state, 'instances');
+ $: viewInstance = allInstance.slice(0, 30);
+ $: allRoute = listOf(state, 'route');
+ $: allGitea = listOf(state, 'gitea_runner');
+ $: allBackup = listOf(state, 'backup');
+ $: localMachine = allMachine.filter((machine) => !machine.cloud_provider);
+ $: privateRepository = allRepository.filter((repo) => repo.installation === Number(selectedInstallation) && repo.private);
+ $: activeByPool = countsByPool(state);
+ $: spotCount = previewSpots(state).counts;
+ $: spotPreview = previewSpots(state).launches;
+ $: openAlerts = allAlert.filter((alert) => !alert.acknowledged).length;
+ $: onlineMachines = allMachine.filter((machine) => machine.state === 'online').length;
+ $: queuedJobs = allJob.filter((job) => job.status === 'queued').length;
+ $: activeReservations = countActive(state);
+ $: machineCount = allMachine.length;
+ $: repositoryCount = allRepository.length;
+ $: noMachine = allMachine.length === 0;
+ $: hasMachine = allMachine.length > 0;
+ $: noOnline = onlineMachines === 0;
+ $: noRoute = allRoute.length === 0;
+ $: noRunner = allRunner.length === 0 && allGroup.length === 0;
+ $: noRepository = allRepository.length === 0;
+ $: noWorkflow = allWorkflow.length === 0;
+ $: noPool = allPool.length === 0;
+ $: noInstance = allInstance.length === 0;
+ $: noJob = allJob.length === 0;
+ $: noAlert = allAlert.length === 0;
+ $: noInstallation = allInstallation.length === 0;
+ $: noGitea = allGitea.length === 0;
+ $: noLocalMachine = localMachine.length === 0;
+ $: noPrivateRepository = privateRepository.length === 0;
  const duration=(j:Row)=>j.started_at&&j.completed_at?Math.round((Date.parse(j.completed_at)-Date.parse(j.started_at))/1000)+'s':'—';
  function explain(message:string){const known:Record<string,string>={'try later':'Espere um pouco e tente de novo.','invalid credentials':'Senha incorreta.','invalid setup code':'Código inválido ou vencido.','setup already completed':'O administrador já existe. Entre com e-mail e senha.','email and password (12+ characters) required':'Use um e-mail e uma senha com 12 caracteres ou mais.','authentication required':'Entre de novo.','session expired':'A sessão expirou. Entre de novo.','CSRF token required':'Recarregue a página e tente de novo.','origin denied':'Abra o painel pelo endereço em que ele foi iniciado.','invalid workflow':'Esse fluxo não é um YAML válido.','workflow required':'Cole o fluxo.','route required':'Salve ou selecione uma ordem.','route not found':'Ordem não encontrada.','machine not found':'Máquina não encontrada.','invalid limits':'Os limites não são válidos. Vagas de 1 a 100, memória a partir de 512 MB e disco a partir de 1024 MB.','invalid timezone':'Fuso horário inválido. Use um nome como UTC ou America/Sao_Paulo.','not found':'Não encontrado.','unknown machine':'Escolha uma máquina cadastrada.','pool: invalid limits or missing fields':'Faltam nome, máquina, etiquetas ou limites válidos.','image must be pinned by sha256 digest':'A imagem do container precisa do SHA256.','service pool requires a runner version and both architecture checksums':'Informe a versão do actions/runner e os dois SHA256.','trusted workloads must be explicitly acknowledged':'Marque que este conjunto só executa código que você confia.','active organization pools require an explicit runner group':'Conjunto de organização ativo precisa do grupo de runners.','repository runners do not use organization runner groups':'Conjunto de repositório não usa grupo.','invalid or expired TOTP':'Código do autenticador inválido ou vencido.','valid RSA PEM, App ID and strong webhook secret required':'Identificador da App, chave PEM e segredo dos eventos com 24 caracteres ou mais.','password 12+, interval and retention required':'A senha do backup precisa ter 12 caracteres ou mais.','HTTPS webhook required':'O endereço de alertas precisa ser HTTPS.','HTTPS S3 endpoint required':'O endereço da cópia precisa ser HTTPS.','configure backups first':'Configure a cópia antes de executar.','drain instances before deleting pool':'Drene as instâncias antes de excluir o conjunto.','explicit self-hosted label required':'A troca permanente precisa da etiqueta self-hosted.','complex destination':'Esse trabalho não entra neste ajuste: matriz, needs, grupo ou fluxo reutilizável.','doctor not ready':'A máquina ainda não passou na verificação.','machine is not connected':'A máquina não conectou. A verificação não foi enviada.','active job must finish before removal':'Espere o trabalho em andamento terminar antes de remover.','runners must be removed before the agent':'Remova o registro do runner antes de tirar o agente.','machine cannot be paused':'Essa máquina não pode ser pausada.','machine is not paused':'A máquina não está pausada.','removal already started':'A remoção já começou.','revoked identity cannot resume':'Uma máquina revogada não volta a receber trabalho.','gitea instance must be https':'A instância Gitea precisa ser um endereço HTTPS, sem usuário na URL.','invalid gitea registration':'Confira nome, etiquetas, versão, SHA256 e o token de registro.','invalid gitea labels':'Use nomes de etiqueta simples. O Fleet acrescenta :host.','invalid gitea checksum':'Cada SHA256 precisa ter 64 caracteres hexadecimais.','invalid gitea runner version':'A versão do gitea-runner é três números, como 6.0.1.','unsupported architecture':'A arquitetura desta máquina não tem pacote do gitea-runner.','origin is not allowed':'O painel precisa de um endereço HTTPS, ou localhost, para mostrar o comando.','panel origin is not allowed':'O painel precisa de um endereço HTTPS para criar a App.'};return known[message]||message}
  async function run(fn:()=>Promise<void>){busy=true;error='';success='';try{await fn()}catch(e){const message=e instanceof Error?e.message:String(e);if(message==='reauthentication required'){afterElevation=fn;elevation=true;return}error=explain(message)}finally{busy=false}}
@@ -98,6 +265,7 @@
     throw new Error('Não consegui confirmar a sessão.');
   }
   auth = status;
+  sessionReady = true;
   setCSRF(typeof status.csrf === 'string' ? status.csrf : '');
   if (status.authenticated !== true) {
     loadError = '';
@@ -125,10 +293,13 @@
  async function saveForm(){await run(async()=>{const machine=form==='machine';const v=machine?{name:editor.name,max_slots:finiteNumber(editor.max_slots),cpu:finiteNumber(editor.cpu),memory_mb:finiteNumber(editor.memory_mb),disk_mb:finiteNumber(editor.disk_mb),shared:editor.shared===true,timezone:typeof editor.timezone==='string'?editor.timezone:'',start_hour:finiteNumber(editor.start_hour),end_hour:finiteNumber(editor.end_hour)}:editor;await api(form==='pool'?'/pools'+(editID?'/'+editID:''):'/machines/'+editID,editID?'PUT':'POST',v);form='';await reload();success=machine?'Configuração salva. Se a máquina está no ar, ela recebe os limites agora.':'Configuração salva.'})}
  async function action(path:string,body?:unknown){await run(async()=>{await api(path,'POST',body);await reload();if(path.endsWith('/update')){updateFor='';updateURL='';success='Atualização do agente solicitada. Vagas, CPU e memória não mudam por aqui.'}else{success='Operação solicitada.'}})}
  let enrollmentSeen: string[] = [];
- function enrollmentArrivals(): Row[] {
-  const seen = new Set(enrollmentSeen);
-  return rows('machine').filter((machine) => !seen.has(String(machine.id)));
+ function unseenMachines(current: Row, seenIds: string[]): Row[] {
+  const seen = new Set(seenIds);
+  return listOf(current, 'machine').filter((machine) => !seen.has(String(machine.id)));
  }
+ $: arrivedMachines = unseenMachines(state, enrollmentSeen);
+ $: noArrived = arrivedMachines.length === 0;
+ $: offlineSummary = allMachine.map((machine) => String(machine.name || '') + ' está ' + labelOf(machine.state).toLowerCase()).join('. ');
  async function newCode() {
   enrollmentSeen = rows('machine').map((machine) => String(machine.id));
   await run(async () => {
@@ -793,7 +964,7 @@
       {#each pages as item}
         <a href={item.href} aria-current={tab===item.key?'page':undefined}>
           {item.label}
-          {#if item.key==='alerts'&&rows('alert').filter(a=>!a.acknowledged).length}<span class="count">{rows('alert').filter(a=>!a.acknowledged).length}</span>{/if}
+          {#if item.key==='alerts'&&openAlerts}<span class="count">{openAlerts}</span>{/if}
         </a>
       {/each}
     </nav>
@@ -808,35 +979,35 @@
         <p class="muted">{intro[tab]}</p>
       </div>
       <div class="header-actions">
-        {#if tab==='machines'||(tab==='overview'&&rows('machine').length>0)}<button type="button" class="primary" onclick={newCode}>Instalar runner</button>{/if}
+        {#if tab==='machines'||(tab==='overview'&&hasMachine)}<button type="button" class="primary" onclick={newCode}>Instalar runner</button>{/if}
         {#if tab==='pools'}<button type="button" class="primary" onclick={()=>openForm('pool')}>Criar conjunto</button>{/if}
         <button type="button" onclick={()=>run(async()=>{await api('/auth/logout','POST',{});location.reload()})}>Sair</button>
       </div>
     </header>
 
     {#if tab==='overview'}
-      {#if rows('machine').length===0}
+      {#if noMachine}
         <section class="callout"><h2>Instale o runner</h2><p>Um comando, na máquina que vai executar o trabalho. Ela não precisa deste repositório.</p><button type="button" class="primary" onclick={newCode}>Instalar runner</button></section>
-      {:else if !rows('machine').some((machine) => machine.state==='online')}
-        <section class="callout"><h2>Nenhuma máquina no ar</h2><p>{rows('machine').map((machine) => machine.name + ' está ' + labelOf(machine.state).toLowerCase()).join('. ')}. O cadastro existe. Sem contato, ela não recebe trabalho.</p><a class="button primary" href="/maquinas">Ver máquinas</a></section>
+      {:else if noOnline}
+        <section class="callout"><h2>Nenhuma máquina no ar</h2><p>{offlineSummary}. O cadastro existe. Sem contato, ela não recebe trabalho.</p><a class="button primary" href="/maquinas">Ver máquinas</a></section>
       {:else if !settings.github_configured}
         <section class="callout"><h2>Conecte o GitHub</h2><p>Autorize a App. A chave fica no servidor e não aparece aqui.</p><button type="button" class="primary" disabled={busy} onclick={connectGitHub}>Conectar com o GitHub</button></section>
-      {:else if rows('route').length===0}
+      {:else if noRoute}
         <section class="callout"><h2>Defina a ordem</h2><p>Suas máquinas primeiro. Depois, as etiquetas hospedadas, na ordem que você escolher.</p><a class="button primary" href="/migracao">Definir ordem</a></section>
       {:else}
         <section class="callout"><h2>A ordem está salva</h2><p>O próximo trabalho usa a primeira parada disponível: máquina no ar, ou a próxima etiqueta hospedada ligada.</p><a class="button" href="/migracao">Rever ordem</a></section>
       {/if}
       <dl class="meters">
-        <div><dt>No ar</dt><dd>{rows('machine').filter(m=>m.state==='online').length}<span> / {rows('machine').length}</span></dd></div>
-        <div><dt>Reservas ativas</dt><dd>{active().length}</dd></div>
-        <div><dt>Trabalhos na fila</dt><dd>{rows('job').filter(j=>j.status==='queued').length}</dd></div>
-        <div><dt>Repositórios</dt><dd>{rows('repository').length}</dd></div>
+        <div><dt>No ar</dt><dd>{onlineMachines}<span> / {machineCount}</span></dd></div>
+        <div><dt>Reservas ativas</dt><dd>{activeReservations}</dd></div>
+        <div><dt>Trabalhos na fila</dt><dd>{queuedJobs}</dd></div>
+        <div><dt>Repositórios</dt><dd>{repositoryCount}</dd></div>
       </dl>
       <div class="split">
         <section class="card">
           <h2>Saúde da frota</h2>
-          {#if rows('machine').length===0}<p class="muted">Nenhuma máquina ainda.</p>{/if}
-          {#each rows('machine') as m (m.id)}
+          {#if noMachine}<p class="muted">Nenhuma máquina ainda.</p>{/if}
+          {#each allMachine as m (m.id)}
             <div class="line">
               <div><b>{m.name}</b><small>{m.arch} · {stamp(m.last_seen)}</small></div>
               <span class="badge" class:good={m.state==='online'} class:bad={m.state==='offline'||m.state==='revoked'} class:warn={m.state==='draining'||m.state==='paused'||m.state==='removing'}>{labelOf(m.state)}</span>
@@ -860,12 +1031,12 @@
         <p class="muted">Acesso limitado aos repositórios selecionados na GitHub App. Nenhum fluxo é modificado no inventário.</p>
         <div class="toolbar align-end">
           <label class="field grow">Instalação
-            <select bind:value={selectedInstallation}><option value={0}>Selecione a instalação</option>{#each rows('installation') as i}<option value={i.id}>{i.owner} · #{i.id}{i.active===false?' (revogada)':''}</option>{/each}</select>
+            <select bind:value={selectedInstallation}><option value={0}>Selecione a instalação</option>{#each allInstallation as i}<option value={i.id}>{i.owner} · #{i.id}{i.active===false?' (revogada)':''}</option>{/each}</select>
           </label>
           <button type="button" class="primary" disabled={busy||!selectedInstallation} onclick={scan}>Executar inventário</button>
           <button type="button" disabled={!selectedInstallation} onclick={()=>{groupOrganization=rows('installation').find(i=>i.id===Number(selectedInstallation))?.owner||'';form='group'}}>Criar grupo restrito</button>
         </div>
-        {#each rows('scan') as scan}
+        {#each allScan as scan}
           <div class="notice">
             <b>#{scan.installation} · {labelOf(scan.state)}</b>
             <span>{scan.repositories||0} repositórios · {scan.jobs||0} trabalhos · {stamp(scan.finished)}</span>
@@ -875,17 +1046,17 @@
       </section>
       <section class="card">
         <h2>Executores e grupos</h2>
-        {#each rows('runner') as r}<div class="line"><div><b>{r.target}</b><small>{r.scope==='org'?'Organização':'Repositório'} · {namesOf(r,'runners').join(', ') || 'nenhum runner'}</small></div></div>{/each}
-        {#each rows('group') as g}<div class="line"><div><b>{g.target}</b><small>{namesOf(g,'runner_groups').join(', ') || 'Nenhum grupo listado.'}</small></div></div>{/each}
-        {#if !rows('runner').length && !rows('group').length}<p class="muted">Nenhum runner ou grupo visto neste inventário.</p>{/if}
+        {#each allRunner as r}<div class="line"><div><b>{r.target}</b><small>{r.scope==='org'?'Organização':'Repositório'} · {namesOf(r,'runners').join(', ') || 'nenhum runner'}</small></div></div>{/each}
+        {#each allGroup as g}<div class="line"><div><b>{g.target}</b><small>{namesOf(g,'runner_groups').join(', ') || 'Nenhum grupo listado.'}</small></div></div>{/each}
+        {#if noRunner}<p class="muted">Nenhum runner ou grupo visto neste inventário.</p>{/if}
       </section>
       <div class="toolbar"><h2>Repositórios</h2><input class="search" placeholder="Filtrar repositórios…" bind:value={search}/></div>
       <section class="card table-wrap">
         <table>
           <thead><tr><th>Repositório</th><th>Visibilidade</th><th>Ramo</th><th>Observado</th></tr></thead>
-          <tbody>{#each filtered('repository') as r}<tr><td><a href={r.html_url} target="_blank" rel="noreferrer">{r.full_name}</a></td><td>{r.private?'Privado':'Público'}</td><td>{r.default_branch}</td><td>{stamp(r.observed_at)}</td></tr>{/each}</tbody>
+          <tbody>{#each viewRepository as r}<tr><td><a href={r.html_url} target="_blank" rel="noreferrer">{r.full_name}</a></td><td>{r.private?'Privado':'Público'}</td><td>{r.default_branch}</td><td>{stamp(r.observed_at)}</td></tr>{/each}</tbody>
         </table>
-        {#if !rows('repository').length}<p class="empty">Execute o inventário após conectar a App.</p>{/if}
+        {#if noRepository}<p class="empty">Execute o inventário após conectar a App.</p>{/if}
       </section>
 
     {:else if tab==='workflows'}
@@ -893,8 +1064,8 @@
         <div class="toolbar"><h2>Ordem de destino</h2><a class="button" href="/maquinas">Cadastrar máquina</a></div>
         <p class="muted">As máquinas vêm primeiro. Em seguida, uma ou mais etiquetas hospedadas, na ordem: por exemplo boat, instabox-medium e ubuntu-latest. Uma máquina entra se estiver no ar, vista há no máximo 45 segundos e sem interrupção. Etiqueta desligada é pulada no próximo trabalho. Isso não troca o destino depois que o trabalho já foi enviado, e o Fleet não chama a API desses planos.</p>
         <label class="field">Nome da ordem<input bind:value={routeName}/></label>
-        {#if rows('route').length}
-          <label class="field">Ordem salva<select bind:value={selectedRoute} onchange={loadSelectedRoute}><option value="">Nova</option>{#each rows('route') as route}<option value={route.id}>{route.name}</option>{/each}</select></label>
+        {#if !noRoute}
+          <label class="field">Ordem salva<select bind:value={selectedRoute} onchange={loadSelectedRoute}><option value="">Nova</option>{#each allRoute as route}<option value={route.id}>{route.name}</option>{/each}</select></label>
         {/if}
         {#each routeStops as stop, index}
           <div class="line">
@@ -909,7 +1080,7 @@
         {/each}
         {#if !routeStops.length}<p class="muted">Nenhuma parada ainda. Coloque as máquinas e, no fim, uma ou mais etiquetas hospedadas.</p>{/if}
         <div class="split tight">
-          <label class="field">Máquina<select bind:value={routeMachine}><option value="">Escolha</option>{#each rows('machine') as m}<option value={m.id}>{m.name}</option>{/each}</select></label>
+          <label class="field">Máquina<select bind:value={routeMachine}><option value="">Escolha</option>{#each allMachine as m}<option value={m.id}>{m.name}</option>{/each}</select></label>
           <label class="field">Etiqueta hospedada<input bind:value={hostedLabel} placeholder="boat, instabox-medium ou ubuntu-latest" spellcheck="false"/></label>
         </div>
         <div class="actions wrap">
@@ -935,7 +1106,7 @@
       </section>
       <div class="toolbar"><p class="muted">Diagnóstico baseado em arquivos e execuções observadas. Selecione uma ordem salva para o pedido de alteração consultar o Fleet na hora do trabalho.</p><input class="search" placeholder="Filtrar fluxo ou repositório…" bind:value={search}/></div>
       <details class="fold"><summary>Troca permanente de etiquetas</summary><div class="fold-body"><p class="muted">Isto substitui a linha <code>runs-on</code> de forma fixa. A ordem acima não usa este campo.</p><label class="field">Etiquetas<input bind:value={migrationLabels} spellcheck="false"/></label></div></details>
-      {#each filtered('workflow') as w}
+      {#each viewWorkflow as w}
         <section class="card">
           <div class="toolbar"><h2>{w.repository}</h2><span class="badge">{w.ref}</span></div>
           <p class="muted">{w.path} · SHA {w.sha?.slice(0,10)}</p>
@@ -955,7 +1126,7 @@
           {/each}
         </section>
       {/each}
-      {#if !rows('workflow').length}<p class="empty">Nenhum fluxo analisado ainda. Expressões não resolvidas são identificadas e não são substituídas automaticamente.</p>{/if}
+      {#if noWorkflow}<p class="empty">Nenhum fluxo analisado ainda. Expressões não resolvidas são identificadas e não são substituídas automaticamente.</p>{/if}
 
     {:else if tab==='machines'}
       <section class="card">
@@ -966,7 +1137,7 @@
       </section>
       <div class="toolbar"><input class="search" placeholder="Filtrar máquinas…" bind:value={search}/></div>
       <div class="cards">
-        {#each filtered('machine') as m (m.id)}
+        {#each viewMachine as m (m.id)}
           <section class="card">
             <div class="toolbar"><h2>{m.name}</h2><span class="badge" class:good={m.state==='online'} class:bad={m.state==='offline'||m.state==='revoked'} class:warn={m.state==='draining'||m.state==='paused'||m.state==='removing'}>{labelOf(m.state)}</span></div>
             <p class="muted">{archLabel(m.arch)}{m.shared?' · compartilhada com outros serviços':''}</p>
@@ -1009,26 +1180,26 @@
           </section>
         {/each}
       </div>
-      {#if !rows('machine').length}<p class="empty">Nenhuma máquina ainda. Use Instalar runner. A máquina não precisa deste repositório.</p>{/if}
+      {#if noMachine}<p class="empty">Nenhuma máquina ainda. Use Instalar runner. A máquina não precisa deste repositório.</p>{/if}
 
     {:else if tab==='pools'}
       <p class="lead">O conjunto diz quais máquinas podem receber o trabalho desse repositório.</p>
       <div class="cards">
-        {#each rows('pool') as p (p.id)}
+        {#each allPool as p (p.id)}
           <section class="card">
             <div class="toolbar"><h2>{p.name}</h2><span class="badge" class:good={p.enabled} class:warn={!p.enabled}>{p.enabled?'Ativo':'Pausado'}</span></div>
             <p>{p.target} <span class="muted">· {labelOf(p.scope)}</span></p>
             <div class="chips">{#each p.labels as l}<span class="badge">{l}</span>{/each}</div>
             <dl class="meters compact">
-              <div><dt>Vagas</dt><dd>{active().filter(i=>i.pool===p.id).length}<span> / {p.max}</span></dd></div>
+              <div><dt>Vagas</dt><dd>{activeByPool[String(p.id)] || 0}<span> / {p.max}</span></dd></div>
               <div><dt>CPU por trabalho</dt><dd>{p.cpu}</dd></div>
               <div><dt>Memória por trabalho</dt><dd>{p.memory_mb} MB</dd></div>
             </dl>
             <p class="muted">{archLabel(p.arch)}{p.weight&&p.weight!==1?' · peso '+p.weight:''} · {p.execution==='service'?'serviço persistente':'container temporário'} · {p.machines?.length||0} máquinas{p.spot?' · EC2 Spot ou sob demanda, se quiser':''}</p>
             <p class="muted">Pausar deixa de enviar trabalhos novos e não apaga os registros. Capacidade ociosa acima do mínimo ainda sai no GitHub.</p>
             {#if p.spot}
-              <p class="muted">{rows('spot_launch').filter((launch:Row)=>launch.pool===p.id).length} máquinas na nuvem registradas</p>
-              {#each rows('spot_launch').filter((launch:Row)=>launch.pool===p.id).slice(0,3) as launch}<small>EC2 {launch.instance_type} · {labelOf(launch.market)} · {labelOf(launch.state)}{launch.error_code?' · '+launch.error_code:''}</small>{/each}
+              <p class="muted">{spotCount[String(p.id)] || 0} máquinas na nuvem registradas</p>
+              {#each spotPreview as launch (launch.id)}{#if launch.pool===p.id}<small>EC2 {launch.instance_type} · {labelOf(launch.market)} · {labelOf(launch.state)}{launch.error_code?' · '+launch.error_code:''}</small>{/if}{/each}
             {/if}
             <div class="actions wrap">
               <button type="button" onclick={()=>openForm('pool',p)}>Editar</button>
@@ -1038,10 +1209,10 @@
           </section>
         {/each}
       </div>
-      {#if !rows('pool').length}<p class="empty">Nenhum conjunto. Instale uma máquina e escolha o repositório.</p>{/if}
+      {#if noPool}<p class="empty">Nenhum conjunto. Instale uma máquina e escolha o repositório.</p>{/if}
       <section class="card">
         <h2>Instâncias e reservas</h2>
-        {#each rows('instances').slice(0,30) as v}
+        {#each viewInstance as v}
           <div class="line">
             <div><b>{v.name}</b><small>{v.pool} · {labelOf(v.state)}{v.error?' · '+v.error:''}</small></div>
             <div class="actions">
@@ -1050,7 +1221,7 @@
             </div>
           </div>
         {/each}
-        {#if !rows('instances').length}<p class="muted">Nenhuma reserva no momento.</p>{/if}
+        {#if noInstance}<p class="muted">Nenhuma reserva no momento.</p>{/if}
       </section>
 
     {:else if tab==='jobs'}
@@ -1059,7 +1230,7 @@
         <table>
           <thead><tr><th>Trabalho / repositório</th><th>Estado</th><th>Runner observado</th><th>Duração</th><th></th></tr></thead>
           <tbody>
-            {#each filtered('job') as j}
+            {#each viewJob as j}
               <tr>
                 <td><b>{j.name}</b><small>{j.repository}</small><small>{j.labels?.join(', ')}</small>{#if j.queue_reason}<small class="warning">{j.queue_reason}</small>{/if}</td>
                 <td><span class="badge" class:good={j.conclusion==='success'} class:bad={j.conclusion==='failure'||j.conclusion==='failed'}>{labelOf(j.conclusion||j.status)}</span></td>
@@ -1070,11 +1241,11 @@
             {/each}
           </tbody>
         </table>
-        {#if !rows('job').length}<p class="empty">Sem execuções observadas no período.</p>{/if}
+        {#if noJob}<p class="empty">Sem execuções observadas no período.</p>{/if}
       </section>
 
     {:else if tab==='alerts'}
-      {#each rows('alert') as a}
+      {#each allAlert as a}
         <section class="card">
           <div class="toolbar"><h2>{a.title}</h2><span class="badge" class:bad={!a.acknowledged}>{a.acknowledged?'Reconhecido':'Aberto'}</span></div>
           <p>{a.message}</p>
@@ -1082,7 +1253,7 @@
           {#if !a.acknowledged}<button type="button" onclick={()=>action('/alerts/'+encodeURIComponent(a.id)+'/ack',{})}>Reconhecer</button>{/if}
         </section>
       {/each}
-      {#if !rows('alert').length}<p class="empty">Nenhum alerta registrado.</p>{/if}
+      {#if noAlert}<p class="empty">Nenhum alerta registrado.</p>{/if}
 
     {:else if tab==='audit'}
       <div class="audit-list">
@@ -1112,8 +1283,8 @@
           {#if settings.github_configured}
             <p class="muted">App {settings.github_app_id||'—'}{settings.github_slug?' · '+settings.github_slug:''}. A chave privada não volta para o navegador.</p>
             {#if settings.github_install_url}<p><a href={settings.github_install_url} target="_blank" rel="noreferrer">Instalar nas contas</a></p>{/if}
-            {#if rows('installation').length}
-              {#each rows('installation') as installed}
+            {#if !noInstallation}
+              {#each allInstallation as installed}
                 <div class="line"><div><b>{installed.owner}</b><small>{installed.scope_type==='Organization'?'Organização':'Conta'}{installed.active===false?' · revogada':''}</small></div></div>
               {/each}
             {:else}
@@ -1185,7 +1356,7 @@
           <h3>Inscrever runner</h3>
           <p class="muted">O token sai das configurações do Gitea e não fica gravado aqui. Os dois SHA256 vêm de dl.gitea.com/gitea-runner. A máquina baixa o binário da própria arquitetura. Confirme que não há trabalho em andamento antes de remover: o Fleet não vê o estado do trabalho no Gitea e também não apaga o runner na interface do Gitea.</p>
           <form onsubmit={e=>{e.preventDefault();registerGitea()}}>
-            <label class="field">Máquina<select bind:value={giteaMachine} required><option value="">Escolha</option>{#each rows('machine') as machine}<option value={machine.id}>{machine.name}</option>{/each}</select></label>
+            <label class="field">Máquina<select bind:value={giteaMachine} required><option value="">Escolha</option>{#each allMachine as machine}<option value={machine.id}>{machine.name}</option>{/each}</select></label>
             <div class="split tight">
               <label class="field">Nome<input bind:value={giteaName} required spellcheck="false"/></label>
               <label class="field">Versão<input bind:value={giteaVersion} placeholder="6.0.1" required spellcheck="false"/></label>
@@ -1196,13 +1367,13 @@
             <label class="field">SHA256 Linux ARM64<input bind:value={giteaShaArm64} required pattern={"[0-9a-fA-F]{64}"} spellcheck="false"/></label>
             <button class="primary" disabled={busy||!giteaMachine}>Inscrever</button>
           </form>
-          {#each rows('gitea_runner') as runner (runner.id)}
+          {#each allGitea as runner (runner.id)}
             <div class="line">
               <div><b>{runner.name}</b><small>{routeMachineName(String(runner.machine||''))} · {labelOf(runner.state)} · {(runner.labels||[]).join(', ')}</small></div>
               {#if runner.state!=='removing'}<button type="button" class="danger" onclick={()=>ask('Remover este runner nesta máquina? O serviço local para. Apague o runner nas configurações do Gitea se ele ainda aparecer lá. Confirme que não há trabalho em andamento.', async()=>{await api('/gitea/runners/'+runner.id+'/remove','POST',{});await reload();success='Remoção pedida.'})}>Remover</button>{/if}
             </div>
           {/each}
-          {#if !rows('gitea_runner').length}<p class="muted">Nenhum runner Gitea inscrito por aqui.</p>{/if}
+          {#if noGitea}<p class="muted">Nenhum runner Gitea inscrito por aqui.</p>{/if}
         {/if}
       </section>
       <details class="fold">
@@ -1227,7 +1398,7 @@
             </div>
           </form>
           <p class="warning">A restauração também precisa do arquivo master.key e das chaves da CA. O kit de recuperação está na documentação.</p>
-          {#each rows('backup') as b}<div class="line"><span>{stamp(b.created)}</span><span>{labelOf(b.status)}</span><small>{b.error||b.location}</small></div>{/each}
+          {#each allBackup as b}<div class="line"><span>{stamp(b.created)}</span><span>{labelOf(b.status)}</span><small>{b.error||b.location}</small></div>{/each}
         </div>
       </details>
     {/if}
@@ -1258,7 +1429,7 @@
         {#if form==='pool'}<p class="muted">Conjunto de organização exige grupo de runners restrito. Conjunto de repositório não usa grupo. As etiquetas precisam corresponder a todas as de <code>runs-on</code>. {#if editor.execution==='service'}O runner oficial fica como serviço persistente na máquina, sem Docker.{:else}A imagem deve conter o runner oficial e as ferramentas do trabalho, fixada pelo SHA256.{/if}</p>{/if}
         {#if form==='pool'}
           <div class="split tight">
-            <label class="field">Instalação GitHub<select bind:value={editor.installation}>{#each rows('installation') as i}<option value={i.id}>{i.owner} · #{i.id}</option>{/each}</select></label>
+            <label class="field">Instalação GitHub<select bind:value={editor.installation}>{#each allInstallation as i}<option value={i.id}>{i.owner} · #{i.id}</option>{/each}</select></label>
             <label class="field">Escopo<select bind:value={editor.scope}><option value="org">Organização</option><option value="repo">Repositório</option></select></label>
           </div>
           <label class="field">{editor.scope==='org'?'Organização':'Dono/repositório'}<input bind:value={editor.target}/></label>
@@ -1278,10 +1449,10 @@
           {/if}
           <fieldset class="choices">
             <legend>Máquinas</legend>
-            {#each rows('machine').filter(m=>!m.cloud_provider) as m}
+            {#each localMachine as m}
               <label class="choice"><input type="checkbox" checked={Array.isArray(editor.machines)&&editor.machines.includes(m.id)} onchange={()=>toggleMachine(String(m.id))}/> {m.name} · {archLabel(m.arch)}</label>
             {/each}
-            {#if !rows('machine').filter(m=>!m.cloud_provider).length}<p class="muted">Instale um runner antes de salvar o conjunto.</p>{/if}
+            {#if noLocalMachine}<p class="muted">Instale um runner antes de salvar o conjunto.</p>{/if}
           </fieldset>
           <label class="choice"><input type="checkbox" bind:checked={editor.enabled}/> Conjunto ativo</label>
           <label class="choice"><input type="checkbox" bind:checked={editor.trusted}/> Este conjunto só executa código que eu confio.</label>
@@ -1354,10 +1525,10 @@
           </li>
           <li>
             <p>O estado aparece aqui. Não precisa adivinhar pelo terminal.</p>
-            {#if !enrollmentArrivals().length}
+            {#if noArrived}
               <p>Aguardando a máquina. Quando o terminal terminar, o nome e o estado entram nesta lista.</p>
             {:else}
-              {#each enrollmentArrivals() as machine (machine.id)}
+              {#each arrivedMachines as machine (machine.id)}
                 <p class:success={machine.state==='online'} class:error={machine.state!=='online'}>{machine.name}: {labelOf(machine.state)}. {machine.state==='online'?'Conectada.':'Cadastrou, ainda sem contato.'} Último contato: {stamp(machine.last_seen)}.</p>
               {/each}
               <a class="button" href="/maquinas" onclick={() => { form = ''; }}>Ver em Máquinas</a>
@@ -1371,10 +1542,10 @@
         <label class="field">Nome do grupo<input bind:value={groupName}/></label>
         <fieldset class="choices">
           <legend>Repositórios privados</legend>
-          {#each rows('repository').filter(r=>r.installation===Number(selectedInstallation)&&r.private) as r}
+          {#each privateRepository as r}
             <label class="choice"><input type="checkbox" checked={groupRepos.includes(Number(r.id))} onchange={()=>toggleRepo(Number(r.id))}/> {r.full_name}</label>
           {/each}
-          {#if !rows('repository').filter(r=>r.installation===Number(selectedInstallation)&&r.private).length}<p class="muted">Nenhum repositório privado neste inventário.</p>{/if}
+          {#if noPrivateRepository}<p class="muted">Nenhum repositório privado neste inventário.</p>{/if}
         </fieldset>
         <button type="button" class="primary" disabled={busy||!groupRepos.length} onclick={()=>run(async()=>{await api('/github/groups','POST',{installation:Number(selectedInstallation),organization:groupOrganization,name:groupName,repositories:groupRepos});form='';success='Grupo criado; inventário solicitado.'})}>Criar grupo no GitHub</button>
       {:else if form==='ssh'}
