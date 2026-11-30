@@ -11,6 +11,50 @@ import (
 	"time"
 )
 
+func TestAgentAuthProof(t *testing.T) {
+	ca, err := LoadCA(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrBytes, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM, _, err := ca.Issue(string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrBytes})), "machine-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := ParseAgentCert(ca.Cert, certPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signature, err := SignAgentAuth(key, "nonce-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = VerifyAgentAuth(cert, "nonce-1", signature); err != nil {
+		t.Fatal(err)
+	}
+	if err = VerifyAgentAuth(cert, "nonce-2", signature); err == nil {
+		t.Fatal("proof accepted for another challenge")
+	}
+	other, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreign, err := SignAgentAuth(other, "nonce-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = VerifyAgentAuth(cert, "nonce-1", foreign); err == nil {
+		t.Fatal("proof accepted from another key")
+	}
+}
+
 func TestPasswordAndEncryptedSecrets(t *testing.T) {
 	hash := Password("a strong passphrase")
 	if !Verify(hash, "a strong passphrase") || Verify(hash, "wrong") || Verify("malformed", "wrong") {

@@ -26,6 +26,7 @@ import (
 	"runnerfleet/internal/github"
 	"runnerfleet/internal/security"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -643,9 +644,320 @@ func TestStaticBootstrapGetsExactCSPHash(t *testing.T) {
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 	sum := sha256.Sum256([]byte(script))
-	if w.Code != 200 || !strings.Contains(w.Header().Get("Content-Security-Policy"), "'sha256-"+base64.StdEncoding.EncodeToString(sum[:])+"'") {
+	if w.Code != 200 || !strings.Contains(w.Header().Get("Content-Security-Policy"), "'sha256-"+base64.StdEncoding.EncodeToString(sum[:])+"'") || w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatal("bootstrap blocked by CSP", w.Code, w.Header())
 	}
+}
+
+func TestDoctorRequiresLiveChannel(t *testing.T) {
+	s := testServer(t)
+	code, err := s.SetupCode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, _, _ := request(t, s, "POST", "/api/auth/setup", map[string]any{"code": code, "email": "a@example.com", "password": "a secure password"}, nil, "")
+	if status != 201 {
+		t.Fatal(status)
+	}
+	status, body, cookie := request(t, s, "POST", "/api/auth/login", map[string]any{"email": "a@example.com", "password": "a secure password"}, nil, "")
+	if status != 200 || cookie == nil {
+		t.Fatal(status, body)
+	}
+	_, id := enrollTest(t, s)
+	status, body, _ = request(t, s, "POST", "/api/machines/"+id+"/doctor", map[string]any{}, cookie, text(body["csrf"]))
+	if status != 409 || text(body["error"]) != "machine is not connected" {
+		t.Fatal(status, body)
+	}
+	var n int
+	if err = s.Store.DB.QueryRow(`SELECT COUNT(*) FROM commands WHERE machine=?`, id).Scan(&n); err != nil || n != 0 {
+		t.Fatal(n, err)
+	}
+}
+
+func TestAgentPathIsNotThePanel(t *testing.T) {
+	s := testServer(t)
+	s.Cfg.WebDir = t.TempDir()
+	if err := os.WriteFile(filepath.Join(s.Cfg.WebDir, "index.html"), []byte("<!doctype html><html>panel</html>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	page := httptest.NewRecorder()
+	s.Handler().ServeHTTP(page, httptest.NewRequest(http.MethodGet, "/agent", nil))
+	if page.Code != 200 || strings.Contains(page.Body.String(), "panel") || !strings.Contains(page.Body.String(), "canal do agente") {
+		t.Fatal(page.Code, page.Body.String())
+	}
+	upgrade := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/agent", nil)
+	request.Header.Set("Upgrade", "websocket")
+	request.Header.Set("Connection", "Upgrade")
+	s.Handler().ServeHTTP(upgrade, request)
+	if upgrade.Code == 200 || strings.Contains(upgrade.Body.String(), "panel") {
+		t.Fatal(upgrade.Code, upgrade.Body.String())
+	}
+}
+
+func TestProxiedAgentUsesSignedProof(t *testing.T) {
+	s := testServer(t)
+	cert, id := enrollTest(t, s)
+	ts := httptest.NewServer(s.Handler())
+	defer ts.Close()
+	dial := websocket.Dialer{HandshakeTimeout: 5 * time.Second}
+	conn, _, err := dial.Dial("ws"+ts.URL[4:]+"/agent", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	var challenge map[string]any
+	if err = conn.ReadJSON(&challenge); err != nil || text(challenge["type"]) != "challenge" {
+		t.Fatal(err, challenge)
+	}
+	nonce := text(challenge["data"].(map[string]any)["nonce"])
+	other, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad, err := security.SignAgentAuth(other, nonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw}))
+	if err = conn.WriteJSON(map[string]any{"type": "heartbeat", "data": map[string]any{"doctor": map[string]any{}, "telemetry": map[string]any{}, "instances": []any{}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err = conn.WriteJSON(map[string]any{"type": "auth", "data": map[string]any{"cert": certPEM, "signature": bad}}); err != nil {
+		t.Fatal(err)
+	}
+	var rejected map[string]any
+	if err = conn.ReadJSON(&rejected); err == nil {
+		t.Fatal("rejected proof stayed open", rejected)
+	}
+	var machine capacity.Machine
+	if err = s.Store.Read("machine", id, &machine); err != nil || machine.State == "online" || machine.LastSeen != 0 {
+		t.Fatal(machine, err)
+	}
+	conn, _, err = dial.Dial("ws"+ts.URL[4:]+"/agent", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if err = conn.ReadJSON(&challenge); err != nil || text(challenge["type"]) != "challenge" {
+		t.Fatal(err, challenge)
+	}
+	nonce = text(challenge["data"].(map[string]any)["nonce"])
+	key := cert.PrivateKey.(*ecdsa.PrivateKey)
+	signature, err := security.SignAgentAuth(key, nonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = conn.WriteJSON(map[string]any{"type": "auth", "data": map[string]any{"cert": certPEM, "signature": signature}}); err != nil {
+		t.Fatal(err)
+	}
+	if err = conn.WriteJSON(map[string]any{"type": "heartbeat", "data": map[string]any{"doctor": map[string]any{"ready": true}, "telemetry": map[string]any{}, "instances": []any{}}}); err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if err = conn.ReadJSON(&out); err != nil || text(out["type"]) != "policy" {
+		t.Fatal(err, out)
+	}
+	if err = s.Store.Read("machine", id, &machine); err != nil || machine.State != "online" || machine.LastSeen == 0 {
+		t.Fatal(machine, err)
+	}
+	if !s.machineConnected(id) {
+		t.Fatal("signed channel was not registered")
+	}
+}
+
+func TestMissingDownloadIsNotThePanel(t *testing.T) {
+	s := testServer(t)
+	s.Cfg.WebDir = t.TempDir()
+	if err := os.WriteFile(filepath.Join(s.Cfg.WebDir, "index.html"), []byte("<!doctype html><html>panel</html>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(s.Cfg.WebDir, "downloads"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.Cfg.WebDir, "downloads", "install.sh"), []byte("#!/bin/sh\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	missing := httptest.NewRecorder()
+	s.Handler().ServeHTTP(missing, httptest.NewRequest(http.MethodGet, "/downloads/release-public.pem", nil))
+	if missing.Code != 404 || strings.Contains(missing.Body.String(), "panel") {
+		t.Fatal(missing.Code, missing.Body.String())
+	}
+	present := httptest.NewRecorder()
+	s.Handler().ServeHTTP(present, httptest.NewRequest(http.MethodGet, "/downloads/install.sh", nil))
+	if present.Code != 200 || !strings.Contains(present.Body.String(), "#!/bin/sh") || present.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal(present.Code, present.Body.String(), present.Header().Get("Cache-Control"))
+	}
+	page := httptest.NewRecorder()
+	s.Handler().ServeHTTP(page, httptest.NewRequest(http.MethodGet, "/machines", nil))
+	if page.Code != 200 || !strings.Contains(page.Body.String(), "panel") || page.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal(page.Code, page.Body.String(), page.Header().Get("Cache-Control"))
+	}
+}
+
+func TestImmutableAssetIsCached(t *testing.T) {
+	s := testServer(t)
+	s.Cfg.WebDir = t.TempDir()
+	dir := filepath.Join(s.Cfg.WebDir, "_app", "immutable")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "app.js"), []byte("console.log('app')\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	asset := httptest.NewRecorder()
+	s.Handler().ServeHTTP(asset, httptest.NewRequest(http.MethodGet, "/_app/immutable/app.js", nil))
+	if asset.Code != 200 || asset.Header().Get("Cache-Control") != "public, max-age=31536000, immutable" || !strings.Contains(asset.Body.String(), "console.log") {
+		t.Fatal(asset.Code, asset.Header().Get("Cache-Control"), asset.Body.String())
+	}
+	if err := os.WriteFile(filepath.Join(s.Cfg.WebDir, "index.html"), []byte("<!doctype html><html>panel</html>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	missing := httptest.NewRecorder()
+	s.Handler().ServeHTTP(missing, httptest.NewRequest(http.MethodGet, "/_app/immutable/missing.js", nil))
+	if missing.Code != 200 || !strings.Contains(missing.Body.String(), "panel") || missing.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal(missing.Code, missing.Header().Get("Cache-Control"), missing.Body.String())
+	}
+}
+
+func TestSavedMachineLimitsReachTheOpenAgent(t *testing.T) {
+	s := testServer(t)
+	code, err := s.SetupCode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, _, _ := request(t, s, "POST", "/api/auth/setup", map[string]any{"code": code, "email": "a@example.com", "password": "a secure password"}, nil, "")
+	if status != 201 {
+		t.Fatal(status)
+	}
+	status, body, cookie := request(t, s, "POST", "/api/auth/login", map[string]any{"email": "a@example.com", "password": "a secure password"}, nil, "")
+	if status != 200 || cookie == nil {
+		t.Fatal(status, body)
+	}
+	csrf := text(body["csrf"])
+	cert, id := enrollTest(t, s)
+	ts := httptest.NewUnstartedServer(s.AgentHandler())
+	ts.TLS = s.AgentTLS()
+	ts.StartTLS()
+	defer ts.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(ts.Certificate())
+	dial := websocket.Dialer{TLSClientConfig: &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{cert}}}
+	conn, _, err := dial.Dial("wss"+ts.URL[5:]+"/agent", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err = conn.WriteJSON(map[string]any{"type": "heartbeat", "data": map[string]any{"doctor": map[string]any{"ready": true}, "telemetry": map[string]any{}, "instances": []any{}}}); err != nil {
+		t.Fatal(err)
+	}
+	if slots := readPolicySlots(t, conn); slots != 1 {
+		t.Fatal(slots)
+	}
+	status, body, _ = request(t, s, "PUT", "/api/machines/"+id, map[string]any{
+		"name": "host", "max_slots": 7, "cpu": 2, "memory_mb": 2048, "disk_mb": 4096, "shared": true, "timezone": "UTC", "start_hour": 0, "end_hour": 0,
+	}, cookie, csrf)
+	if status != 200 || body["max_slots"] != float64(7) {
+		t.Fatal(status, body)
+	}
+	if slots := readPolicySlots(t, conn); slots != 7 {
+		t.Fatal(slots)
+	}
+	if err = conn.WriteJSON(map[string]any{"type": "heartbeat", "data": map[string]any{"doctor": map[string]any{"ready": true}, "telemetry": map[string]any{}, "instances": []any{}}}); err != nil {
+		t.Fatal(err)
+	}
+	if slots := readPolicySlots(t, conn); slots != 7 {
+		t.Fatal(slots)
+	}
+	var machine capacity.Machine
+	if err = s.Store.Read("machine", id, &machine); err != nil || machine.MaxSlots != 7 || machine.CPU != 2 {
+		t.Fatal(machine, err)
+	}
+}
+
+func TestMachineMergeKeepsTheLatestLimits(t *testing.T) {
+	s := testServer(t)
+	_, id := enrollTest(t, s)
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for n := 0; n < 30; n++ {
+				_, err := s.updateMachine(id, func(m *capacity.Machine) error {
+					m.LastSeen = time.Now().Unix()
+					if !preserveMachineState(m.State) {
+						m.State = "online"
+					}
+					return nil
+				})
+				if err != nil {
+					errs <- err
+					return
+				}
+			}
+		}()
+	}
+	for n := 0; n < 30; n++ {
+		if _, err := s.updateMachine(id, func(m *capacity.Machine) error {
+			m.MaxSlots = 3 + (n % 4)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if _, err := s.updateMachine(id, func(m *capacity.Machine) error {
+		m.MaxSlots = 9
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.updateMachine(id, func(m *capacity.Machine) error {
+		m.LastSeen = time.Now().Unix()
+		if !preserveMachineState(m.State) {
+			m.State = "online"
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var got capacity.Machine
+	if err := s.Store.Read("machine", id, &got); err != nil || got.MaxSlots != 9 || got.State != "online" {
+		t.Fatal(got.MaxSlots, got.State, err)
+	}
+}
+
+func readPolicySlots(t *testing.T, conn *websocket.Conn) float64 {
+	t.Helper()
+	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var out map[string]any
+	if err := conn.ReadJSON(&out); err != nil {
+		t.Fatal(err)
+	}
+	if text(out["type"]) != "policy" {
+		t.Fatal(out)
+	}
+	data, ok := out["data"].(map[string]any)
+	if !ok {
+		t.Fatal(out)
+	}
+	slots, ok := data["max_slots"].(float64)
+	if !ok {
+		t.Fatal(data)
+	}
+	return slots
 }
 
 func TestServicePoolScalesIdleRunnersDownToTarget(t *testing.T) {

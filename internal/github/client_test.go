@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -38,6 +39,23 @@ func TestInstallationTokensAreScopedAndCached(t *testing.T) {
 	}
 	if tokens["/app/installations/1/access_tokens"] != 1 || tokens["/app/installations/2/access_tokens"] != 1 {
 		t.Fatal(tokens)
+	}
+}
+func TestExchangeManifestDoesNotSendABearerOrReturnTheBodyOnFailure(t *testing.T) {
+	secret := "response-body-must-stay-out-of-the-error"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			t.Error("bearer sent")
+		}
+		http.Error(w, secret, http.StatusForbidden)
+	}))
+	defer ts.Close()
+	_, err := ExchangeManifest(t.Context(), ts.Client(), ts.URL, "0123456789abcdef")
+	if err == nil || strings.Contains(err.Error(), secret) {
+		t.Fatal(err)
+	}
+	if _, err = ExchangeManifest(t.Context(), ts.Client(), ts.URL, "../admin"); err == nil {
+		t.Fatal("unsafe manifest code accepted")
 	}
 }
 func TestScopeRejectsPathInjection(t *testing.T) {

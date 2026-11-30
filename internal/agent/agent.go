@@ -21,6 +21,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runnerfleet/internal/capacity"
+	"runnerfleet/internal/gitea"
+	"runnerfleet/internal/security"
 	"runnerfleet/internal/store"
 	"runtime"
 	"strconv"
@@ -324,6 +326,32 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 	}
 }
+func (a *Agent) answerChallenge(conn *websocket.Conn, data json.RawMessage) error {
+	var challenge struct {
+		Nonce string `json:"nonce"`
+	}
+	if json.Unmarshal(data, &challenge) != nil {
+		return errors.New("invalid challenge")
+	}
+	pair, err := tls.LoadX509KeyPair(filepath.Join(a.Cfg.StateDir, "client.pem"), filepath.Join(a.Cfg.StateDir, "client-key.pem"))
+	if err != nil {
+		return err
+	}
+	key, ok := pair.PrivateKey.(*ecdsa.PrivateKey)
+	if !ok {
+		return errors.New("invalid challenge")
+	}
+	signature, err := security.SignAgentAuth(key, challenge.Nonce)
+	if err != nil {
+		return err
+	}
+	certPEM, err := os.ReadFile(filepath.Join(a.Cfg.StateDir, "client.pem"))
+	if err != nil {
+		return err
+	}
+	conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	return conn.WriteJSON(map[string]any{"type": "auth", "data": map[string]any{"cert": string(certPEM), "signature": signature}})
+}
 func (a *Agent) connect(ctx context.Context) error {
 	connCtx, cancelConnection := context.WithCancel(ctx)
 	defer cancelConnection()
@@ -393,6 +421,17 @@ func (a *Agent) connect(ctx context.Context) error {
 		conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		return conn.WriteJSON(map[string]any{"type": "heartbeat", "data": map[string]any{"doctor": doctor, "telemetry": a.telemetry(), "instances": instances, "logs": logs, "interrupting_at": interruptingAt}})
 	}
+	select {
+	case <-ctx.Done():
+		return nil
+	case m := <-incoming:
+		if m.Type == "challenge" {
+			if e = a.answerChallenge(conn, m.Data); e != nil {
+				return e
+			}
+		}
+	case <-time.After(750 * time.Millisecond):
+	}
 	if e = sendHeartbeat(); e != nil {
 		return e
 	}
@@ -418,6 +457,13 @@ func (a *Agent) connect(ctx context.Context) error {
 			}
 		case m := <-incoming:
 			switch m.Type {
+			case "challenge":
+				if e = a.answerChallenge(conn, m.Data); e != nil {
+					return e
+				}
+				if e = sendHeartbeat(); e != nil {
+					return e
+				}
 			case "retired":
 				var ids []string
 				if json.Unmarshal(m.Data, &ids) == nil {
@@ -524,9 +570,33 @@ func (a *Agent) execute(ctx context.Context, command, kind string, b json.RawMes
 			return e
 		}
 		return a.start(ctx, command, spec)
+	case "gitea-register":
+		return a.registerGitea(b)
+	case "gitea-remove":
+		return a.removeGitea(b)
 	default:
 		return errors.New("unsupported command")
 	}
+}
+func (a *Agent) registerGitea(b json.RawMessage) error {
+	var reg gitea.Registration
+	if json.Unmarshal(b, &reg) != nil {
+		return errors.New("invalid gitea registration")
+	}
+	body, err := gitea.Request(reg, runtime.GOARCH)
+	if err != nil {
+		return errors.New("invalid gitea registration")
+	}
+	return writeServiceRequest(reg.ID, body)
+}
+func (a *Agent) removeGitea(b json.RawMessage) error {
+	var v struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(b, &v) != nil {
+		return errors.New("invalid gitea registration")
+	}
+	return writeRemoveRequest(v.ID)
 }
 func (a *Agent) start(ctx context.Context, command string, spec capacity.Spec) error {
 	a.mu.Lock()

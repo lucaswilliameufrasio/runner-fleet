@@ -1,9 +1,186 @@
 #!/bin/sh
 set -eu
 umask 077
-[ "$(id -u)" = 0 ] || { echo 'Run installer as root' >&2; exit 1; }
+
+shell_quote() {
+  printf "'"
+  printf '%s' "$1" | sed "s/'/'\\\\''/g"
+  printf "'"
+}
+
+# Zero when sudo may run this installer, or when the policy is hidden until a password is typed.
+sudo_can_run_installer() {
+  list_status=0
+  list=$(sudo -n -l 2>&1) || list_status=$?
+  if printf '%s\n' "$list" | LC_ALL=C grep -Eq 'password is required|a terminal is required|senha é necessária|é necessária uma senha'; then
+    return 0
+  fi
+  if [ "$list_status" -ne 0 ]; then
+    return 1
+  fi
+  if printf '%s\n' "$list" | LC_ALL=C grep -Eq '\(ALL( : ALL)?\) .*ALL|\(root\) .*ALL|(^|[^[:alnum:]_])(/usr/bin/sh|/bin/sh)([^[:alnum:]_]|$)'; then
+    return 0
+  fi
+  return 1
+}
+
+if [ "$(id -u)" != 0 ]; then
+  mark_dir=''
+  if [ -n "${HOME-}" ] && [ "$HOME" != '/' ] && [ -d "$HOME" ] && [ -w "$HOME" ]; then
+    mark_dir=$(mktemp -d "$HOME/.runner-fleet-elevate.XXXXXX") || mark_dir=''
+  fi
+  ran_sudo=0
+  status=1
+  if [ -n "$mark_dir" ] && command -v sudo >/dev/null 2>&1 && sudo_can_run_installer; then
+    ran_sudo=1
+    # A terminal needs a pty so the code prompt can be read after sudo.
+    # Automated runs have no terminal and pass RF_CODE_FILE, so they do not.
+    if [ -t 0 ]; then
+      sudo -t env RF_ELEVATE_MARK="$mark_dir/ok" RF_SERVER="${RF_SERVER-}" RF_CODE_FILE="${RF_CODE_FILE-}" RF_NAME="${RF_NAME-}" RF_CLOUD_INSTANCE_ID="${RF_CLOUD_INSTANCE_ID-}" RF_RELEASE_PUBLIC_KEY_FILE="${RF_RELEASE_PUBLIC_KEY_FILE-}" sh "$0" || status=$?
+    else
+      sudo env RF_ELEVATE_MARK="$mark_dir/ok" RF_SERVER="${RF_SERVER-}" RF_CODE_FILE="${RF_CODE_FILE-}" RF_NAME="${RF_NAME-}" RF_CLOUD_INSTANCE_ID="${RF_CLOUD_INSTANCE_ID-}" RF_RELEASE_PUBLIC_KEY_FILE="${RF_RELEASE_PUBLIC_KEY_FILE-}" sh "$0" || status=$?
+    fi
+    if [ -f "$mark_dir/ok" ]; then
+      rm -rf "$mark_dir"
+      exit "$status"
+    fi
+  elif [ -z "$mark_dir" ] && command -v sudo >/dev/null 2>&1 && sudo_can_run_installer; then
+    # No mark file: a failure inside the installer must not be retried with su.
+    if [ -t 0 ]; then
+      exec sudo -t env RF_SERVER="${RF_SERVER-}" RF_CODE_FILE="${RF_CODE_FILE-}" RF_NAME="${RF_NAME-}" RF_CLOUD_INSTANCE_ID="${RF_CLOUD_INSTANCE_ID-}" RF_RELEASE_PUBLIC_KEY_FILE="${RF_RELEASE_PUBLIC_KEY_FILE-}" sh "$0"
+    fi
+    exec sudo env RF_SERVER="${RF_SERVER-}" RF_CODE_FILE="${RF_CODE_FILE-}" RF_NAME="${RF_NAME-}" RF_CLOUD_INSTANCE_ID="${RF_CLOUD_INSTANCE_ID-}" RF_RELEASE_PUBLIC_KEY_FILE="${RF_RELEASE_PUBLIC_KEY_FILE-}" sh "$0"
+  fi
+  if [ -n "$mark_dir" ]; then
+    rm -rf "$mark_dir"
+  fi
+  if [ "$ran_sudo" -eq 1 ]; then
+    echo 'O sudo não chegou a executar o instalador. Digite a senha de root.' >&2
+  elif command -v sudo >/dev/null 2>&1; then
+    echo 'O sudo desta sessão não pode executar o instalador. Digite a senha de root.' >&2
+  else
+    echo 'Esta sessão não é root e não há sudo. Digite a senha de root.' >&2
+  fi
+  if [ ! -t 0 ] || ! command -v su >/dev/null 2>&1; then
+    echo 'Entre como root e rode o mesmo comando.' >&2
+    exit 1
+  fi
+  exec su -c "env RF_SERVER=$(shell_quote "${RF_SERVER-}") RF_CODE_FILE=$(shell_quote "${RF_CODE_FILE-}") RF_NAME=$(shell_quote "${RF_NAME-}") RF_CLOUD_INSTANCE_ID=$(shell_quote "${RF_CLOUD_INSTANCE_ID-}") RF_RELEASE_PUBLIC_KEY_FILE=$(shell_quote "${RF_RELEASE_PUBLIC_KEY_FILE-}") sh $(shell_quote "$0")"
+fi
+if [ -n "${RF_ELEVATE_MARK-}" ]; then
+  case "$RF_ELEVATE_MARK" in
+    /home/*/.runner-fleet-elevate.[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789]*/ok)
+      mark_parent=$(dirname "$RF_ELEVATE_MARK")
+      if [ -d "$mark_parent" ] && [ ! -L "$mark_parent" ] && [ ! -L "$RF_ELEVATE_MARK" ] && [ ! -e "$RF_ELEVATE_MARK" ]; then
+        printf 'ok\n' > "$RF_ELEVATE_MARK"
+      fi
+      ;;
+  esac
+  unset RF_ELEVATE_MARK
+fi
 if [ ! -d /run/systemd/system ] || ! command -v systemctl >/dev/null 2>&1; then
-  echo 'systemd is required' >&2
+  echo 'Este sistema não tem systemd. O instalador precisa de systemd.' >&2
+  exit 1
+fi
+if [ -z "${RF_SERVER-}" ]; then
+  echo 'Falta o endereço do painel. Rode o comando copiado do painel.' >&2
+  exit 1
+fi
+case "$RF_SERVER" in
+  https://*) ;;
+  *) echo 'O painel precisa ser HTTPS.' >&2; exit 1 ;;
+esac
+fetch_signed_agent() {
+  arch=$(uname -m)
+  case "$arch" in
+    x86_64) arch=amd64 ;;
+    aarch64) arch=arm64 ;;
+    *) echo 'Unsupported Linux architecture' >&2; exit 1 ;;
+  esac
+  work=$(mktemp -d)
+  curl -fsS --proto '=https' "$RF_SERVER/downloads/runner-fleet-agent-linux-$arch" -o "$work/agent"
+  curl -fsS --proto '=https' "$RF_SERVER/downloads/SHA256SUMS" -o "$work/SHA256SUMS"
+  curl -fsS --proto '=https' "$RF_SERVER/downloads/SHA256SUMS.sig" -o "$work/SHA256SUMS.sig"
+  curl -fsS --proto '=https' "$RF_SERVER/downloads/release-public.pem" -o "$work/release-public.pem"
+  if [ -n "${RF_RELEASE_PUBLIC_KEY_FILE:-}" ]; then cp "$RF_RELEASE_PUBLIC_KEY_FILE" "$work/release-public.pem"; fi
+  if ! grep -q '^-----BEGIN PUBLIC KEY-----$' "$work/release-public.pem"; then
+    echo 'The panel did not return a release public key. Publish the signed agent before installing.' >&2
+    exit 1
+  fi
+  openssl pkeyutl -verify -pubin -inkey "$work/release-public.pem" -rawin -in "$work/SHA256SUMS" -sigfile "$work/SHA256SUMS.sig" >/dev/null
+  expected=$(awk -v name="runner-fleet-agent-linux-$arch" '$2==name {print $1}' "$work/SHA256SUMS")
+  [ ${#expected} = 64 ]
+  printf '%s  %s\n' "$expected" "$work/agent" | sha256sum -c - >/dev/null
+}
+if [ -f /var/lib/runner-fleet-agent/config.json ]; then
+  replace_identity=0
+  # A terminal without an automated code file can replace the identity.
+  # SSH and Spot pass RF_CODE_FILE and keep the update, with no prompt.
+  if [ -t 0 ] && [ -z "${RF_CODE_FILE-}" ]; then
+    printf '%s\n' 'Esta máquina já tem um agente. Esse agente pode rodar vários runners ao mesmo tempo, até as vagas. Um segundo agente não entra ao lado deste.' >&2
+    printf '%s\n' 'Enter atualiza o agente atual. Ele reconecta com a mesma identidade.' >&2
+    printf '%s\n' 'Digite trocar para apagar essa identidade agora e cadastrar outra com um código novo do painel. Os runners em /var/lib/fleet-runner continuam no disco.' >&2
+    printf '%s' 'Escolha [Enter/trocar]: ' >&2
+    IFS= read -r identity_choice || identity_choice=''
+    cr=$(printf '\r')
+    identity_choice=${identity_choice%"$cr"}
+    case "$identity_choice" in
+      '')
+        replace_identity=0
+        ;;
+      trocar)
+        replace_identity=1
+        ;;
+      *)
+        echo 'Resposta inválida. Enter atualiza. A palavra trocar cadastra outra.' >&2
+        exit 1
+        ;;
+    esac
+    unset identity_choice
+  fi
+  if [ "$replace_identity" -eq 0 ]; then
+    fetch_signed_agent
+    trap 'rm -rf "$work"' EXIT
+    install -d -m 700 -o fleet-agent -g fleet-agent /opt/runner-fleet-agent
+    install -m 755 -o fleet-agent -g fleet-agent "$work/agent" /opt/runner-fleet-agent/agent
+    install -m 644 -o fleet-agent -g fleet-agent "$work/release-public.pem" /var/lib/runner-fleet-agent/release-public.pem
+    systemctl restart runner-fleet-agent
+    printf '%s\n' 'Agente atualizado. Ele reconecta sozinho.'
+    exit 0
+  fi
+  systemctl disable --now runner-fleet-agent >/dev/null 2>&1 || true
+  rm -f \
+    /var/lib/runner-fleet-agent/config.json \
+    /var/lib/runner-fleet-agent/client.pem \
+    /var/lib/runner-fleet-agent/client-key.pem \
+    /var/lib/runner-fleet-agent/ca.pem \
+    /var/lib/runner-fleet-agent/state.json
+  printf '%s\n' 'Identidade anterior apagada. O próximo passo pede um código novo do painel.' >&2
+fi
+# Interactive installs read the one-time code here. It is written to a 0600
+# file and is never taken from the command line, the URL, or the shell history.
+# Automated installs (SSH and Spot) pass RF_CODE_FILE and skip the prompt.
+if [ -z "${RF_CODE_FILE-}" ]; then
+  if [ ! -t 0 ]; then
+    echo 'Não há um terminal para colar o código. Rode o comando copiado do painel num terminal, ou defina RF_CODE_FILE com um arquivo 0600. Não coloque o código no comando.' >&2
+    exit 1
+  fi
+  RF_CODE_FILE=/root/runner-fleet-enrollment
+  printf '%s' 'Cole o código e tecle Enter: ' >&2
+  IFS= read -r enrollment_code || enrollment_code=''
+  cr=$(printf '\r')
+  enrollment_code=${enrollment_code%"$cr"}
+  if ! printf '%s\n' "$enrollment_code" | LC_ALL=C grep -Eq '^[A-Za-z0-9_-]+$'; then
+    unset enrollment_code
+    echo 'Código inválido. Copie só o código do painel. Não coloque o código no comando.' >&2
+    exit 1
+  fi
+  printf '%s\n' "$enrollment_code" > "$RF_CODE_FILE"
+  chmod 600 "$RF_CODE_FILE"
+  unset enrollment_code
+fi
+if [ ! -f "$RF_CODE_FILE" ] || [ ! -s "$RF_CODE_FILE" ]; then
+  echo 'Falta o arquivo do código. Rode o instalador num terminal e cole o código quando ele pedir, ou defina RF_CODE_FILE com um arquivo 0600. Não coloque o código no comando.' >&2
   exit 1
 fi
 
@@ -189,29 +366,8 @@ prepare_host_packages() {
 
 prepare_host_packages
 
-: "${RF_SERVER:?Set RF_SERVER=https://fleet.example.com}"
-: "${RF_CODE_FILE:?Set protected enrollment code file}"
-case "$RF_SERVER" in
-  https://*) ;;
-  *) echo 'HTTPS required' >&2; exit 1 ;;
-esac
-arch=$(uname -m)
-case "$arch" in
-  x86_64) arch=amd64 ;;
-  aarch64) arch=arm64 ;;
-  *) echo 'Unsupported Linux architecture' >&2; exit 1 ;;
-esac
-work=$(mktemp -d)
+fetch_signed_agent
 trap 'rm -rf "$work"' EXIT
-curl -fsS --proto '=https' "$RF_SERVER/downloads/runner-fleet-agent-linux-$arch" -o "$work/agent"
-curl -fsS --proto '=https' "$RF_SERVER/downloads/SHA256SUMS" -o "$work/SHA256SUMS"
-curl -fsS --proto '=https' "$RF_SERVER/downloads/SHA256SUMS.sig" -o "$work/SHA256SUMS.sig"
-curl -fsS --proto '=https' "$RF_SERVER/downloads/release-public.pem" -o "$work/release-public.pem"
-if [ -n "${RF_RELEASE_PUBLIC_KEY_FILE:-}" ]; then cp "$RF_RELEASE_PUBLIC_KEY_FILE" "$work/release-public.pem"; fi
-openssl pkeyutl -verify -pubin -inkey "$work/release-public.pem" -rawin -in "$work/SHA256SUMS" -sigfile "$work/SHA256SUMS.sig" >/dev/null
-expected=$(awk -v name="runner-fleet-agent-linux-$arch" '$2==name {print $1}' "$work/SHA256SUMS")
-[ ${#expected} = 64 ]
-printf '%s  %s\n' "$expected" "$work/agent" | sha256sum -c - >/dev/null
 getent passwd fleet-agent >/dev/null || useradd -m -s /bin/bash fleet-agent
 uid=$(id -u fleet-agent)
 install -d -m 700 -o fleet-agent -g fleet-agent /var/lib/runner-fleet-agent /opt/runner-fleet-agent
@@ -467,6 +623,74 @@ runner_arch() {
   esac
 }
 
+gitea_arch() {
+  machine=$(uname -m)
+  case "$machine" in
+    x86_64)
+      printf '%s\n' amd64
+      ;;
+    aarch64)
+      printf '%s\n' arm64
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+gitea_url_ok() {
+  case "$1" in
+    https://*) ;;
+    *)
+      return 1
+      ;;
+  esac
+  rest=${1#https://}
+  case "$rest" in
+    ''|*@*|*'?'*|*'#'*|*[[:space:]]*|*[!A-Za-z0-9._:/-]*)
+      return 1
+      ;;
+  esac
+  host=${rest%%/*}
+  case "$host" in
+    ''|.*|*.|*..*|*'..'*)
+      return 1
+      ;;
+  esac
+  return 0
+}
+
+gitea_labels_ok() {
+  (
+    set -f
+    IFS=,
+    # Intentional split on commas. Globbing is disabled.
+    # shellcheck disable=SC2086
+    set -- $1
+    if [ "$#" -eq 0 ]; then
+      exit 1
+    fi
+    for label in "$@"; do
+      case "$label" in
+        *:host) ;;
+        *)
+          exit 1
+          ;;
+      esac
+      name=${label%:host}
+      case "$name" in
+        ''|-*|*[!A-Za-z0-9._-]*)
+          exit 1
+          ;;
+      esac
+      if [ "${#name}" -gt 64 ]; then
+        exit 1
+      fi
+    done
+    exit 0
+  )
+}
+
 nologin_shell() {
   for candidate in /usr/sbin/nologin /usr/bin/nologin /sbin/nologin /bin/false; do
     if [ -x "$candidate" ]; then
@@ -567,7 +791,7 @@ read_unit() {
   fi
   unit=$(head -n 1 "$1/.service" | tr -d '\r')
   case "$unit" in
-    actions.runner.*.service) ;;
+    actions.runner.*.service|gitea-runner-*.service) ;;
     *)
       return 1
       ;;
@@ -725,6 +949,111 @@ install_runner() {
   write_status "$req_id" ready "$unit" "$busy" ""
 }
 
+install_gitea() {
+  if ! valid_id "$req_id" || ! gitea_url_ok "$req_url" || ! token_ok "$req_token" || ! name_ok "$req_name" || ! gitea_labels_ok "$req_labels" || ! version_ok "$req_version" || ! hex64 "$req_sha"; then
+    clear_secret
+    write_status "$req_id" error "" no "invalid request" || true
+    return 1
+  fi
+  archive_arch=$(gitea_arch) || {
+    clear_secret
+    write_status "$req_id" error "" no "unsupported architecture" || true
+    return 1
+  }
+  if ! ensure_runner_user; then
+    clear_secret
+    write_status "$req_id" error "" no "runner user rejected" || true
+    return 1
+  fi
+  if ! write_status "$req_id" installing "" no ""; then
+    clear_secret
+    return 1
+  fi
+  runner_dir="$RUNNER_HOME/runners/$req_id"
+  if ! install -d -m 0750 -o "$RUNNER_USER" -g "$RUNNER_USER" "$runner_dir"; then
+    clear_secret
+    write_status "$req_id" error "" no "runner configuration failed" || true
+    return 1
+  fi
+  download_url="https://dl.gitea.com/gitea-runner/${req_version}/gitea-runner-${req_version}-linux-${archive_arch}"
+  if ! curl -fsS --proto '=https' --tlsv1.2 --max-time 180 --max-filesize 80000000 -o "$runner_dir/gitea-runner" "$download_url"; then
+    clear_secret
+    write_status "$req_id" error "" no "runner download failed" || true
+    return 1
+  fi
+  if ! printf '%s  %s\n' "$req_sha" "$runner_dir/gitea-runner" | sha256sum -c - >/dev/null 2>&1; then
+    clear_secret
+    write_status "$req_id" error "" no "runner checksum mismatch" || true
+    return 1
+  fi
+  if ! chown "$RUNNER_USER:$RUNNER_USER" "$runner_dir/gitea-runner" || ! chmod 0750 "$runner_dir/gitea-runner"; then
+    clear_secret
+    write_status "$req_id" error "" no "runner configuration failed" || true
+    return 1
+  fi
+  token_file="$runner_dir/.registration-token"
+  if ! printf '%s' "$req_token" > "$token_file"; then
+    clear_secret
+    write_status "$req_id" error "" no "runner configuration failed" || true
+    return 1
+  fi
+  if ! chown "$RUNNER_USER:$RUNNER_USER" "$token_file" || ! chmod 0400 "$token_file"; then
+    rm -f "$token_file"
+    clear_secret
+    write_status "$req_id" error "" no "runner configuration failed" || true
+    return 1
+  fi
+  clear_secret
+  if ! (
+    cd "$runner_dir" && runuser -u "$RUNNER_USER" -- env -i \
+      PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+      HOME="$RUNNER_HOME" \
+      ./gitea-runner register --no-interactive \
+      --instance "$req_url" \
+      --token-file "$token_file" \
+      --name "$req_name" \
+      --labels "$req_labels"
+  ) >/dev/null 2>&1; then
+    rm -f "$token_file"
+    write_status "$req_id" error "" no "runner configuration failed" || true
+    return 1
+  fi
+  rm -f "$token_file"
+  unit="gitea-runner-${req_id}.service"
+  if ! printf '%s\n' "$unit" > "$runner_dir/.service"; then
+    write_status "$req_id" error "" no "runner configuration failed" || true
+    return 1
+  fi
+  if ! cat > "/etc/systemd/system/$unit" <<EOF
+# runner-fleet
+[Unit]
+Description=Runner Fleet Gitea runner
+After=network-online.target
+
+[Service]
+Type=simple
+User=$RUNNER_USER
+Group=$RUNNER_USER
+WorkingDirectory=$runner_dir
+ExecStart=$runner_dir/gitea-runner daemon
+NoNewPrivileges=true
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  then
+    write_status "$req_id" error "$unit" no "runner configuration failed" || true
+    return 1
+  fi
+  if ! systemctl daemon-reload || ! systemctl enable --now "$unit"; then
+    write_status "$req_id" error "$unit" no "runner configuration failed" || true
+    return 1
+  fi
+  write_status "$req_id" ready "$unit" no ""
+}
+
 remove_runner() {
   if ! valid_id "$req_id"; then
     return 1
@@ -736,6 +1065,11 @@ remove_runner() {
       systemctl stop "$unit" || true
       systemctl disable "$unit" || true
       rm -rf "/etc/systemd/system/${unit}.d"
+      case "$unit" in
+        gitea-runner-*.service)
+          rm -f "/etc/systemd/system/$unit"
+          ;;
+      esac
     fi
     if [ -x "$runner_dir/svc.sh" ]; then
       ( cd "$runner_dir" && ./svc.sh stop ) >/dev/null 2>&1 || true
@@ -790,6 +1124,9 @@ handle_request() {
   case "$action" in
     install)
       install_runner
+      ;;
+    gitea)
+      install_gitea
       ;;
     remove)
       clear_secret
@@ -874,7 +1211,7 @@ if [ ! -f /var/lib/runner-fleet-agent/config.json ]; then
     runuser -u fleet-agent -- /opt/runner-fleet-agent/agent enroll --state /var/lib/runner-fleet-agent --server "$RF_SERVER" --name "${RF_NAME:-$(hostname)}" --code-file /var/lib/runner-fleet-agent/.enrollment-code
   fi
 fi
-rm -f /var/lib/runner-fleet-agent/.enrollment-code
+rm -f /var/lib/runner-fleet-agent/.enrollment-code "$RF_CODE_FILE"
 cat > /etc/systemd/system/runner-fleet-agent.service <<UNIT
 [Unit]
 Description=Runner Fleet outbound agent

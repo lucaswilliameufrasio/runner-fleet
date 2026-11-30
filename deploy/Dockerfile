@@ -1,9 +1,12 @@
-FROM node:24.22.1-trixie-slim AS web
+FROM node:26.13.1-trixie-slim AS web
 WORKDIR /web
+# Node 26 does not ship Corepack. This is the pnpm 12.22.0 standalone binary.
+COPY --from=ghcr.io/pnpm/pnpm:12.22.0 /opt/pnpm /opt/pnpm
+RUN for bin in pnpm pn pnpx pnx; do ln -s "/opt/pnpm/$bin" "/usr/local/bin/$bin"; done
 COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
-RUN corepack pnpm install --frozen-lockfile
+RUN pnpm install --frozen-lockfile
 COPY web/ ./
-RUN corepack pnpm run check && corepack pnpm run build
+RUN pnpm run check && pnpm run build
 FROM golang:1.27.3-trixie AS server
 WORKDIR /src
 COPY go.mod go.sum ./

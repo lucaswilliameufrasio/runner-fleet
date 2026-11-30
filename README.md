@@ -1,12 +1,12 @@
 # Runner Fleet
 
-Central self-hosted para inventariar GitHub Actions e administrar runners Linux em organizações e repositórios pessoais. Servidor e agente em Go, painel SvelteKit estático, SQLite. Um administrador; múltiplos usuários ficam no roadmap.
+Central self-hosted para inventariar GitHub Actions e administrar runners Linux em organizações e repositórios pessoais. Servidor e agente em Go, painel SvelteKit estático, SQLite. Um administrador; múltiplos usuários ficam no roadmap. A interface do painel segue `docs/design-system.md`.
 
 ## O que está implementado
 
 - Setup único, senha Argon2id, sessões/CSRF, TOTP, códigos de recuperação e reautenticação.
 - GitHub App: instalações, repositórios, YAMLs, matrizes literais, workflows reutilizáveis, histórico/tentativas, runners e grupos com acesso selecionado.
-- Cadastro por comando/SSH privado; certificados individuais; WebSocket mTLS de saída, rotação e revogação.
+- Cadastro por comando/SSH privado; certificados individuais; canal websocket de saída com prova assinada atrás de proxy, ou mTLS quando o TLS chega intacto; rotação e revogação.
 - Pools por escopo, budgets globais, pesos, horários e limites por organização. Reservas duráveis incluem runners ociosos.
 - Containers efêmeros e runners persistentes no host. O pool escolhe imagem por digest ou o runner oficial como serviço systemd. Docker rootless fica no modo container; sidecar Docker continua opt-in em máquina dedicada. Reconciliação e drain valem para os dois.
 - Capacidade nas máquinas cadastradas e, opcionalmente, workers EC2 Spot. Spot é uma fonte de máquina, não o único tipo de runner.
@@ -28,13 +28,10 @@ mkdir -p data
 ./dist/runner-fleet-server-linux-amd64 serve \
   --data ./data --web ./web/build --listen 127.0.0.1:8080 \
   --origin https://fleet.example.com \
-  --agent-url wss://agents.example.com/agent \
-  --agent-listen 127.0.0.1:8443 \
-  --tls-cert /etc/runner-fleet/tls/fullchain.pem \
-  --tls-key /etc/runner-fleet/tls/privkey.pem
+  --agent-url wss://fleet.example.com/agent
 ```
 
-Configure o proxy HTTPS conforme `deploy/nginx-sni.conf`. Os dois hostnames usam a porta pública 443; o endpoint do agente recebe TLS intacto e valida os certificados no Go. Certificado público deve incluir `agents.example.com`. O painel é servido por nginx; nunca exponha o HTTP 8080 diretamente em produção.
+O proxy termina o HTTPS e encaminha HTTP, inclusive o websocket `/agent`, para `127.0.0.1:8080`. O agente prova a identidade dentro desse canal; o proxy não precisa entregar o certificado de cliente. `deploy/nginx-sni.conf` é esse proxy. Quem preferir o TLS intacto no Go continua com `--agent-listen`, `--tls-cert`, `--tls-key` e uma URL `wss://` apontando direto para esse listener. Nunca exponha o HTTP 8080 diretamente em produção.
 
 Abra `/setup`, use o código (30 minutos) e crie o admin. `/setup` e outras rotas do painel recebem o fallback da SPA. `--dev` apenas para HTTP no localhost; não use em produção.
 
@@ -48,7 +45,7 @@ docker compose -f deploy/compose.yml run --rm fleet setup-code --data /data
 docker compose -f deploy/compose.yml up -d
 ```
 
-O build requer Docker/BuildKit, acesso aos registries das imagens-base, pacotes npm (via pnpm) e módulos Go; não requer GitHub App, token ou runner do GitHub. O painel fixa pnpm 12.15.0 em `web/package.json` e aprova somente o build do `esbuild` travado no lockfile. `docker compose ... config --quiet` valida a configuração sem subir serviços. O smoke HTTP pode usar `GET /api/health` em instalação local isolada; testes de integração com a API do GitHub continuam usando fixtures/fakes e não validam permissões, rate limits ou webhooks reais.
+O build requer Docker/BuildKit, acesso aos registries das imagens-base, pacotes npm (via pnpm) e módulos Go; não requer GitHub App, token ou runner do GitHub. O painel fixa Node 26.13.1 e pnpm 12.22.0. A imagem oficial do Node 26 não distribui o Corepack. O estágio web copia o binário avulso do pnpm 12.22.0 de `ghcr.io/pnpm/pnpm:12.22.0`, a mesma versão do campo `packageManager`. O build do `esbuild` continua travado no lockfile. `docker compose ... config --quiet` valida a configuração sem subir serviços. O smoke HTTP pode usar `GET /api/health` em instalação local isolada; testes de integração com a API do GitHub continuam usando fixtures/fakes e não validam permissões, rate limits ou webhooks reais.
 
 O build Docker compila o projeto, mas as releases de agentes assinadas precisam ser publicadas em `web/build/downloads`. Esse diretório também está no `.gitignore` e é preenchido pelo `scripts/release.sh`. Para Compose, monte-o conforme o exemplo de volume no arquivo de configuração.
 
@@ -72,18 +69,37 @@ A máquina precisa de Linux com systemd e HTTPS de saída ao painel, ao agente e
 
 ### Por comando
 
-Reautentique no painel e gere um código de cadastro. Salve-o num arquivo `0600`, sem argumento de processo. O código dura 15 minutos e é consumido uma vez.
+No painel, gere o código de cadastro. A senha é pedida nesse momento. O código dura 15 minutos e é consumido uma vez. A máquina não precisa do repositório.
+
+O mesmo comando vale no Debian, Ubuntu, Rocky, AlmaLinux, Fedora, Amazon Linux e SUSE. O instalador escolhe apt, dnf ou zypper. Pode rodar como root ou como um usuário comum. Se a sessão não for root, o instalador tenta o `sudo`. Se o `sudo` não puder executar o script, pede a senha de root. Em seguida pede o código. O arquivo vai para um nome novo em `/tmp`, criado na hora, para uma sessão não esbarrar no arquivo da outra.
+
+Copie o código no painel. Rode o comando. Quando o instalador pedir, cole só o código. Ele não entra no comando, no endereço nem no histórico: o script grava um arquivo `0600` e apaga a variável.
 
 ```sh
-sudo env RF_SERVER=https://fleet.example.com \
-  RF_CODE_FILE=/caminho/privado/enrollment-code \
-  RF_NAME=build-host sh scripts/install.sh
-sudo sh scripts/setup-rootless-docker.sh
+f=$(mktemp /tmp/runner-fleet-install.XXXXXX) && curl -fsS --proto '=https' 'https://fleet.example.com/downloads/install.sh' -o "$f" || { echo 'Não consegui gravar o instalador em /tmp. A linha do curl acima diz se foi rede, disco cheio ou permissão.' >&2; false; } && env RF_SERVER='https://fleet.example.com' sh "$f" && rm -f "$f"
 ```
 
-O primeiro script instala os pacotes de runtime, o agente, o usuário `fleet-agent` e o helper root `runner-fleet-service`. Esse helper cria o usuário `fleet-runner`, sem sudo e fora do grupo `docker`, e registra o runner oficial quando o pool é de serviço. O segundo script configura Docker rootless e só é necessário para pools de container. Ambos precisam de HTTPS externo. Revise o instalador oficial e as políticas de user namespaces/AppArmor da distro. O painel aceita pool de container quando o doctor vê rootless, cgroup v2, driver systemd e limite de memória. Aceita pool de serviço quando o helper está ativo. Pode haver configuração específica da distro; não desative AppArmor globalmente para resolver.
+Instalação automática, como SSH e Spot, continua passando `RF_CODE_FILE` com o arquivo `0600`. Sem terminal e sem esse arquivo, o instalador para antes de instalar pacotes.
+
+O script instala os pacotes de runtime, o agente, o usuário `fleet-agent` e o helper root `runner-fleet-service`. Esse helper cria o usuário `fleet-runner`, sem sudo e fora do grupo `docker`, e registra o runner oficial quando o pool é de serviço. Docker rootless continua fora desse comando e só é necessário para pool de container. O instalador precisa de HTTPS externo. Revise o instalador oficial e as políticas de user namespaces/AppArmor da distro. O painel aceita pool de container quando o doctor vê rootless, cgroup v2, driver systemd e limite de memória. Aceita pool de serviço quando o helper está ativo. Pode haver configuração específica da distro; não desative AppArmor globalmente para resolver.
 
 Os downloads são verificados por manifesto Ed25519. O primeiro trust anchor vem do HTTPS do servidor; para bootstrap com chave previamente confiada, forneça `RF_RELEASE_PUBLIC_KEY_FILE`. Updates posteriores usam essa chave persistida.
+
+## Escolher o destino na hora do job
+
+A máquina entra com o comando de cadastro acima. Não há um segundo instalador.
+
+No painel, em Migração, monte a ordem: as suas máquinas primeiro e, depois, uma ou mais labels hospedadas. Cada label é a que você digita, como `boat`, `instabox-medium` ou `ubuntu-latest`. O Fleet não fala com a API desses planos. Uma máquina conta somente com estado `online`, último sinal há no máximo 45 segundos, sem drenagem e sem interrupção. Pausada ou em remoção fica de fora. Se nenhuma máquina da ordem estiver assim, o job usa a primeira label hospedada que você deixou ligada. Label ausente do campo `enabled` conta como ligada. Desligar uma label não pede outro pull request. Sem máquina elegível e sem label ligada, a consulta falha. Isso não troca o destino depois que o job já foi enviado: se o plano recusar, ficar sem crédito ou não tiver a App, o GitHub não tenta a label seguinte.
+
+O pull request revisado insere um job `fleet` e troca o `runs-on` estático do job escolhido por:
+
+```yaml
+runs-on: ${{ fromJSON(needs.fleet.outputs.runner) }}
+```
+
+Esse job `fleet` roda em `ubuntu-latest` só para consultar a ordem e gasta um pouco de minuto hospedado. Depois que o workflow está assim, mudar a ordem no painel não pede outro pull request. Sem essa alteração, `ubuntu-latest` continua no GitHub hospedado. Matriz, `needs`, grupo e workflow reutilizável não são reescritos.
+
+O endereço consultado fica no workflow. Trate o repositório como lugar que pode ler essa ordem. Em Migração, cole o YAML para ver o arquivo ajustado antes de copiá-lo ou abrir o pull request. Isso não é homologação de produção nem o canário de `docs/CANARY.md`.
 
 Também pode copiar o binário assinado manualmente, executar `agent enroll` como usuário do serviço e instalar o serviço systemd. Use `--code-file`, nunca `--code=...`.
 
@@ -109,7 +125,7 @@ Crie perfis Node/Bun, Go, Rust e Docker com `runner/Dockerfile.tools`, `BASE_IMA
 
 ### Runner persistente
 
-No pool, escolha execução "serviço". Informe a versão oficial do `actions/runner` e os checksums SHA256 de Linux x64 e ARM64. Não há imagem Docker. O agente pede ao helper root para baixar somente o arquivo publicado em `github.com/actions/runner`, conferir o checksum da arquitetura da máquina e registrar com `config.sh` sem `--ephemeral`. O processo fica no usuário `fleet-runner`. CPU e memória viram `CPUQuota` e `MemoryMax` do systemd. Disco continua orçamento de reserva, não quota rígida. O runner permanece entre jobs. Se a quantidade ociosa passar do mínimo e da fila, o scheduler pede o drain do excedente. O drain espera o GitHub marcar o runner como livre, remove o registro e só então o helper desinstala o serviço. Isso não é fronteira de VM.
+No pool, escolha execução "serviço". Informe a versão oficial do `actions/runner` e os checksums SHA256 de Linux x64 e ARM64. Não há imagem Docker. O agente pede ao helper root para baixar somente o arquivo publicado em `github.com/actions/runner`, conferir o checksum da arquitetura da máquina e registrar com `config.sh` sem `--ephemeral`. O processo fica no usuário `fleet-runner`. CPU e memória viram `CPUQuota` e `MemoryMax` do systemd. Disco continua orçamento de reserva, não quota rígida. O runner permanece entre jobs. Se a quantidade ociosa passar do mínimo e da fila, o scheduler pede o drain do excedente. Esse drain de capacidade espera o GitHub marcar o runner como livre, remove o registro e só então o helper desinstala o serviço. Pausar ou drenar a máquina no painel não faz isso: os dois só param jobs novos e deixam o registro. Remover registro, com confirmação e sem job em andamento, é o passo que apaga o runner no GitHub e tira o serviço. Remover o agente é um comando separado, mostrado no painel, e não apaga identidade, logs nem `/var/lib/fleet-runner`. Um runner chamado direto pela label do GitHub continua visível lá até essa remoção, porque pausar não para a unit. Isso não é fronteira de VM.
 
 ### Workers AWS EC2 Spot
 
@@ -162,13 +178,13 @@ Perdeu login: `server recover --data ./data`, use o código em Recuperação por
 go test ./...
 go test -race ./...
 go vet ./...
-(cd web && corepack pnpm install --frozen-lockfile && corepack pnpm run check && corepack pnpm run build)
+(cd web && pnpm install --frozen-lockfile && pnpm run check && pnpm run build)
 go build -buildvcs=false -o bin/server ./cmd/server
 go build -buildvcs=false -o bin/agent ./cmd/agent
 ```
 
-`tests/ui.mjs` testa a interface contra uma instalação local vazia em localhost:8080; requer Playwright/Chromium e `RF_TEST_CODE_FILE`. O script usa dados fictícios. Não aponte para instalação real.
+`tests/ui.mjs` testa a interface contra uma instalação local vazia. A origem padrão é `http://127.0.0.1:8080`; `RF_UI_ORIGIN` aponta para outra. Requer Playwright/Chromium e `RF_TEST_CODE_FILE`. O script usa dados fictícios, percorre as seções e grava capturas em `/tmp/rf-ui`. Não aponte para instalação real.
 
 Para novas releases, use o secret manager do ambiente para injetar o conteúdo da chave privada Ed25519 em `RF_SIGNING_KEY` ao executar `scripts/release.sh` (não coloque o valor em comandos, arquivos do repositório ou logs). O script materializa a chave em arquivo temporário com permissões restritas e o remove ao terminar. Use a chave já confiada pelas máquinas ou faça rotação manual de confiança. A chave privada da release do pacote não está distribuída.
 
-Veja `docs/ADR.md`, `docs/CANARY.md` e `IMPLEMENTATION_STATUS.md`. O registro continua só no GitHub. Gitea, múltiplos usuários/RBAC, API/MCP, VM/microVM, Alpine, macOS e Windows ficam no roadmap.
+Veja `docs/ADR.md`, `docs/CANARY.md` e `IMPLEMENTATION_STATUS.md`. O registro no GitHub continua o caminho principal. O mesmo painel também inscreve um `gitea-runner` oficial: guarda só a URL HTTPS da instância, manda o token uma vez e baixa o binário de `https://dl.gitea.com/gitea-runner/{versão}/`. As labels viram `nome:host`. O job seletor ainda pede `ubuntu-latest` no GitHub; no Gitea essa label precisa existir. Isso não cobre todo YAML do GitHub e não houve inscrição numa instância real. Múltiplos usuários/RBAC, API/MCP, VM/microVM, Alpine, macOS e Windows ficam no roadmap.

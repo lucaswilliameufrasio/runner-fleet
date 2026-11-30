@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -120,6 +121,52 @@ func (c *Client) Do(ctx context.Context, id int64, method, path string, in, out 
 	}
 	return c.raw(ctx, method, path, t, in, out)
 }
+
+type ManifestApp struct {
+	ID            int64  `json:"id"`
+	Slug          string `json:"slug"`
+	PEM           string `json:"pem"`
+	WebhookSecret string `json:"webhook_secret"`
+	ClientID      string `json:"client_id"`
+	ClientSecret  string `json:"client_secret"`
+}
+
+func ExchangeManifest(ctx context.Context, client *http.Client, base, code string) (ManifestApp, error) {
+	if !manifestCodePattern.MatchString(code) {
+		return ManifestApp{}, errors.New("invalid manifest code")
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 45 * time.Second}
+	}
+	if base == "" {
+		base = "https://api.github.com"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/app-manifests/"+code+"/conversions", nil)
+	if err != nil {
+		return ManifestApp{}, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("User-Agent", "runner-fleet")
+	resp, err := client.Do(req)
+	if err != nil {
+		return ManifestApp{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return ManifestApp{}, fmt.Errorf("GitHub manifest exchange: HTTP %d", resp.StatusCode)
+	}
+	var app ManifestApp
+	if err = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&app); err != nil {
+		return ManifestApp{}, errors.New("invalid manifest response")
+	}
+	if app.ID < 1 || app.PEM == "" || len(app.WebhookSecret) < 24 {
+		return ManifestApp{}, errors.New("invalid manifest response")
+	}
+	return app, nil
+}
+
 func (c *Client) Installations(ctx context.Context) ([]map[string]any, error) {
 	t, e := c.JWT()
 	if e != nil {
@@ -148,6 +195,9 @@ func Scope(kind, target string) (string, error) {
 	}
 	return "", errors.New("invalid scope")
 }
+
+var manifestCodePattern = regexp.MustCompile(`^[A-Za-z0-9]{8,128}$`)
+
 func valid(s string) bool {
 	if s == "" || s == "." || s == ".." {
 		return false

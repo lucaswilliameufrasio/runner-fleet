@@ -42,10 +42,14 @@ type Server struct {
 	Key           []byte
 	CA            *security.CA
 	mu            sync.Mutex
+	records       sync.Mutex
 	channels      map[string]*websocket.Conn
+	kicks         map[string]chan struct{}
+	scheduleKick  chan struct{}
 	limits        map[string]*limit
 	ctx           context.Context
 	ghClient      *github.Client
+	githubAPI     string
 	spotMu        sync.Mutex
 	spotProviders map[string]*spot.Provider
 }
@@ -67,7 +71,7 @@ func New(cfg Config) (*Server, error) {
 	if e != nil {
 		return nil, e
 	}
-	v := &Server{Store: s, Cfg: cfg, Key: key, CA: ca, channels: map[string]*websocket.Conn{}, limits: map[string]*limit{}, spotProviders: map[string]*spot.Provider{}}
+	v := &Server{Store: s, Cfg: cfg, Key: key, CA: ca, channels: map[string]*websocket.Conn{}, kicks: map[string]chan struct{}{}, scheduleKick: make(chan struct{}, 1), limits: map[string]*limit{}, spotProviders: map[string]*spot.Provider{}}
 	if s.Get("installation_id") == "" {
 		s.Set("installation_id", security.Random(16))
 	}
@@ -120,18 +124,21 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST /api/auth/recover", s.recover)
 	m.HandleFunc("POST /api/enroll", s.enroll)
 	m.HandleFunc("POST /api/github/webhook", s.webhook)
+	m.HandleFunc("GET /api/route/{token}", s.resolveRoute)
 	for _, route := range []struct {
 		pattern string
 		fn      http.HandlerFunc
 	}{
 		{"GET /api/state", s.state}, {"GET /api/events", s.events}, {"POST /api/auth/logout", s.logout}, {"POST /api/auth/reauth", s.reauth}, {"POST /api/auth/totp/start", s.totpStart}, {"POST /api/auth/totp/enable", s.totpEnable}, {"GET /api/audit", s.audit},
-		{"GET /api/settings", s.settingsGet}, {"PUT /api/settings", s.settingsPut}, {"PUT /api/github/app", s.appPut}, {"POST /api/github/groups", s.createGroup}, {"POST /api/github/refresh", s.refresh}, {"POST /api/github/scan", s.scanRequest}, {"POST /api/github/migration", s.migration}, {"GET /api/jobs/{id}/logs", s.jobLogs},
-		{"POST /api/enrollment", s.enrollment}, {"PUT /api/machines/{id}", s.machinePut}, {"POST /api/machines/{id}/revoke", s.machineRevoke}, {"POST /api/machines/{id}/drain", s.machineDrain}, {"POST /api/machines/{id}/resume", s.machineResume}, {"POST /api/machines/{id}/doctor", s.machineDoctor}, {"POST /api/machines/{id}/update", s.machineUpdate},
+		{"GET /api/settings", s.settingsGet}, {"PUT /api/settings", s.settingsPut}, {"PUT /api/github/app", s.appPut}, {"POST /api/github/manifest/start", s.manifestStart}, {"GET /api/github/manifest/complete", s.manifestComplete}, {"POST /api/github/groups", s.createGroup}, {"POST /api/github/refresh", s.refresh}, {"POST /api/github/scan", s.scanRequest}, {"POST /api/github/migration", s.migration}, {"GET /api/jobs/{id}/logs", s.jobLogs},
+		{"POST /api/enrollment", s.enrollment}, {"PUT /api/machines/{id}", s.machinePut}, {"POST /api/machines/{id}/revoke", s.machineRevoke}, {"POST /api/machines/{id}/pause", s.machinePause}, {"POST /api/machines/{id}/drain", s.machineDrain}, {"POST /api/machines/{id}/resume", s.machineResume}, {"POST /api/machines/{id}/remove", s.machineRemove}, {"POST /api/machines/{id}/uninstall-agent", s.machineUninstallAgent}, {"POST /api/machines/{id}/doctor", s.machineDoctor}, {"POST /api/machines/{id}/update", s.machineUpdate},
 		{"POST /api/pools", s.poolPut}, {"PUT /api/pools/{id}", s.poolPut}, {"DELETE /api/pools/{id}", s.poolDelete}, {"POST /api/instances/{id}/drain", s.instanceDrain},
+		{"POST /api/routes", s.routeCreate}, {"PUT /api/routes/{id}", s.routeUpdate}, {"DELETE /api/routes/{id}", s.routeDelete}, {"POST /api/workflows/preview", s.workflowPreview}, {"PUT /api/gitea", s.giteaPut}, {"POST /api/gitea/runners", s.giteaRegister}, {"POST /api/gitea/runners/{id}/remove", s.giteaRemove},
 		{"POST /api/alerts/{id}/ack", s.alertAck}, {"PUT /api/backups/config", s.backupConfig}, {"POST /api/backups/run", s.backupRequest}, {"POST /api/bootstrap/ssh", s.sshBootstrap}, {"GET /api/export", s.export},
 	} {
 		m.Handle(route.pattern, s.auth(route.fn))
 	}
+	m.HandleFunc("GET /agent", s.agentGateway)
 	m.HandleFunc("GET /", s.static)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -151,14 +158,37 @@ func (s *Server) Handler() http.Handler {
 		m.ServeHTTP(w, r)
 	})
 }
+func (s *Server) agentGateway(w http.ResponseWriter, r *http.Request) {
+	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		s.channel(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, "Este endereço é o canal do agente.\nO navegador não conecta a máquina. Quem abre o canal é o agente instalado nela.\n")
+}
 func (s *Server) static(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/api/") {
 		fail(w, 404, "not found")
 		return
 	}
-	p := filepath.Join(s.Cfg.WebDir, filepath.Clean("/"+r.URL.Path))
+	cleaned := filepath.Clean("/" + r.URL.Path)
+	p := filepath.Join(s.Cfg.WebDir, cleaned)
+	fallback := false
 	if f, e := os.Stat(p); e != nil || f.IsDir() {
+		if strings.HasPrefix(cleaned, "/downloads/") {
+			w.Header().Set("Cache-Control", "no-store")
+			fail(w, 404, "not found")
+			return
+		}
 		p = filepath.Join(s.Cfg.WebDir, "index.html")
+		fallback = true
+	}
+	if fallback || !strings.HasPrefix(cleaned, "/_app/immutable/") {
+		w.Header().Set("Cache-Control", "no-store")
+	} else {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	}
 	if strings.HasSuffix(p, ".html") {
 		if b, e := os.ReadFile(p); e == nil {
@@ -446,7 +476,7 @@ func (s *Server) totpEnable(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) snapshot() map[string]any {
 	v := map[string]any{}
-	for _, k := range []string{"machine", "pool", "installation", "repository", "workflow", "job", "runner", "group", "scan", "alert", "backup", "agentlog"} {
+	for _, k := range []string{"machine", "pool", "installation", "repository", "workflow", "job", "runner", "group", "scan", "alert", "backup", "agentlog", "route", "gitea_runner"} {
 		a, e := s.Store.List(k)
 		if e != nil {
 			v[k] = []any{}
@@ -517,6 +547,15 @@ func (s *Server) settingsGet(w http.ResponseWriter, r *http.Request) {
 		v = map[string]any{"log_days": 14, "history_days": 90, "audit_days": 180, "scan_days": 30, "scan_hours": 6, "org_max_slots": 8, "alert_webhook": ""}
 	}
 	v["github_configured"] = s.Store.Get("github_app") != ""
+	v["github_slug"] = s.Store.Get("github_slug")
+	if slug := text(v["github_slug"]); slug != "" {
+		v["github_install_url"] = "https://github.com/apps/" + slug + "/installations/new"
+	}
+	var app appConfig
+	if s.secretGet("github_app", &app) == nil {
+		v["github_app_id"] = app.AppID
+	}
+	v["gitea_instance"] = s.Store.Get("gitea_instance")
 	v["agent_url"] = s.Cfg.AgentURL
 	var cfg backups.Config
 	s.secretGet("backup_config", &cfg)
@@ -575,6 +614,7 @@ type appConfig struct {
 	AppID         string `json:"app_id"`
 	PrivateKey    string `json:"private_key"`
 	WebhookSecret string `json:"webhook_secret"`
+	ClientSecret  string `json:"client_secret,omitempty"`
 }
 
 func (s *Server) gh() (*github.Client, error) {
@@ -588,6 +628,9 @@ func (s *Server) gh() (*github.Client, error) {
 		return nil, errors.New("GitHub App not configured")
 	}
 	c := github.New(v.AppID, v.PrivateKey)
+	if s.githubAPI != "" {
+		c.Base = s.githubAPI
+	}
 	if _, e := c.JWT(); e != nil {
 		return nil, e
 	}
@@ -756,6 +799,46 @@ func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
 	}
 	write(w, 201, response)
 }
+
+var errStopChannel = errors.New("stop channel")
+var errLeaveMachine = errors.New("leave machine")
+var errCloudManaged = errors.New("cloud worker capacity is managed by its pool")
+var errInvalidLimits = errors.New("invalid limits")
+var errInvalidTimezone = errors.New("invalid timezone")
+var errNotPaused = errors.New("machine is not paused")
+var errRemovalStarted = errors.New("removal already started")
+var errRevokedResume = errors.New("revoked identity cannot resume")
+var errCannotPause = errors.New("machine cannot be paused")
+
+func (s *Server) updateMachine(id string, mutate func(*capacity.Machine) error) (capacity.Machine, error) {
+	s.records.Lock()
+	defer s.records.Unlock()
+	var current capacity.Machine
+	if err := s.Store.Read("machine", id, &current); err != nil {
+		return capacity.Machine{}, err
+	}
+	if err := mutate(&current); err != nil {
+		return current, err
+	}
+	if err := s.Store.Put("machine", current.ID, current); err != nil {
+		return current, err
+	}
+	return current, nil
+}
+
+func (s *Server) kickPolicy(id string) {
+	s.mu.Lock()
+	kick := s.kicks[id]
+	s.mu.Unlock()
+	if kick == nil {
+		return
+	}
+	select {
+	case kick <- struct{}{}:
+	default:
+	}
+}
+
 func (s *Server) machinePut(w http.ResponseWriter, r *http.Request) {
 	var v struct {
 		Name      string  `json:"name"`
@@ -771,33 +854,44 @@ func (s *Server) machinePut(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &v) {
 		return
 	}
-	var m capacity.Machine
-	if s.Store.Read("machine", r.PathValue("id"), &m) != nil {
+	m, err := s.updateMachine(r.PathValue("id"), func(m *capacity.Machine) error {
+		if m.CloudProvider != "" {
+			return errCloudManaged
+		}
+		if v.MaxSlots < 1 || v.MaxSlots > 100 || v.CPU <= 0 || v.MemoryMB < 512 || v.DiskMB < 1024 || v.StartHour < 0 || v.StartHour > 23 || v.EndHour < 0 || v.EndHour > 23 {
+			return errInvalidLimits
+		}
+		if _, e := time.LoadLocation(v.Timezone); e != nil {
+			return errInvalidTimezone
+		}
+		m.Name = v.Name
+		m.MaxSlots = v.MaxSlots
+		m.CPU = v.CPU
+		m.MemoryMB = v.MemoryMB
+		m.DiskMB = v.DiskMB
+		m.Shared = v.Shared
+		m.Timezone = v.Timezone
+		m.StartHour = v.StartHour
+		m.EndHour = v.EndHour
+		return nil
+	})
+	if errors.Is(err, errCloudManaged) {
+		fail(w, 409, err.Error())
+		return
+	}
+	if errors.Is(err, errInvalidLimits) || errors.Is(err, errInvalidTimezone) {
+		fail(w, 400, err.Error())
+		return
+	}
+	if errors.Is(err, sql.ErrNoRows) {
 		fail(w, 404, "machine not found")
 		return
 	}
-	if m.CloudProvider != "" {
-		fail(w, 409, "cloud worker capacity is managed by its pool")
+	if err != nil {
+		fail(w, 500, "save failed")
 		return
 	}
-	if v.MaxSlots < 1 || v.MaxSlots > 100 || v.CPU <= 0 || v.MemoryMB < 512 || v.DiskMB < 1024 || v.StartHour < 0 || v.StartHour > 23 || v.EndHour < 0 || v.EndHour > 23 {
-		fail(w, 400, "invalid limits")
-		return
-	}
-	if _, e := time.LoadLocation(v.Timezone); e != nil {
-		fail(w, 400, "invalid timezone")
-		return
-	}
-	m.Name = v.Name
-	m.MaxSlots = v.MaxSlots
-	m.CPU = v.CPU
-	m.MemoryMB = v.MemoryMB
-	m.DiskMB = v.DiskMB
-	m.Shared = v.Shared
-	m.Timezone = v.Timezone
-	m.StartHour = v.StartHour
-	m.EndHour = v.EndHour
-	s.Store.Put("machine", m.ID, m)
+	s.kickPolicy(m.ID)
 	s.Store.Audit("admin", "machine.update", m.ID, "success")
 	write(w, 200, m)
 }
@@ -805,13 +899,18 @@ func (s *Server) machineRevoke(w http.ResponseWriter, r *http.Request) {
 	if !s.elevated(w, r) {
 		return
 	}
-	var m capacity.Machine
-	if s.Store.Read("machine", r.PathValue("id"), &m) != nil {
+	m, err := s.updateMachine(r.PathValue("id"), func(m *capacity.Machine) error {
+		m.State = "revoked"
+		return nil
+	})
+	if errors.Is(err, sql.ErrNoRows) {
 		fail(w, 404, "machine not found")
 		return
 	}
-	m.State = "revoked"
-	s.Store.Put("machine", m.ID, m)
+	if err != nil {
+		fail(w, 500, "save failed")
+		return
+	}
 	s.mu.Lock()
 	if c := s.channels[m.ID]; c != nil {
 		c.Close()
@@ -820,39 +919,79 @@ func (s *Server) machineRevoke(w http.ResponseWriter, r *http.Request) {
 	s.Store.Audit("admin", "machine.revoke", m.ID, "success; reservations preserved")
 	write(w, 200, m)
 }
+func (s *Server) machinePause(w http.ResponseWriter, r *http.Request) {
+	s.machineHold(w, r, "paused")
+}
 func (s *Server) machineDrain(w http.ResponseWriter, r *http.Request) {
-	s.machineState(w, r, "draining")
+	s.machineHold(w, r, "draining")
 }
 func (s *Server) machineResume(w http.ResponseWriter, r *http.Request) {
-	s.machineState(w, r, "online")
-}
-func (s *Server) machineState(w http.ResponseWriter, r *http.Request, state string) {
-	var m capacity.Machine
-	if s.Store.Read("machine", r.PathValue("id"), &m) != nil {
+	m, err := s.updateMachine(r.PathValue("id"), func(m *capacity.Machine) error {
+		if m.State == "revoked" {
+			return errRevokedResume
+		}
+		if m.State == "removing" {
+			return errRemovalStarted
+		}
+		if m.State != "paused" && m.State != "draining" {
+			return errNotPaused
+		}
+		m.State = "online"
+		return nil
+	})
+	if errors.Is(err, errRevokedResume) || errors.Is(err, errRemovalStarted) || errors.Is(err, errNotPaused) {
+		fail(w, 409, err.Error())
+		return
+	}
+	if errors.Is(err, sql.ErrNoRows) {
 		fail(w, 404, "not found")
 		return
 	}
-	if m.State == "revoked" {
-		fail(w, 409, "revoked identity cannot resume")
+	if err != nil {
+		fail(w, 500, "save failed")
 		return
 	}
-	m.State = state
-	s.Store.Put("machine", m.ID, m)
-	if state == "draining" {
-		a, _ := capacity.List(s.Store)
-		for _, v := range a {
-			if v.Machine == m.ID && capacity.Active(v.State) {
-				capacity.Command(s.Store, m.ID, "drain", map[string]any{"instance": v.ID})
-			}
+	s.kickPolicy(m.ID)
+	s.Store.Audit("admin", "machine.online", m.ID, "success")
+	write(w, 200, m)
+}
+func (s *Server) machineHold(w http.ResponseWriter, r *http.Request, state string) {
+	m, err := s.updateMachine(r.PathValue("id"), func(m *capacity.Machine) error {
+		if m.State == "revoked" || m.State == "removing" || m.State == "terminated" || m.State == "terminating" {
+			return errCannotPause
 		}
+		m.State = state
+		return nil
+	})
+	if errors.Is(err, errCannotPause) {
+		fail(w, 409, err.Error())
+		return
 	}
+	if errors.Is(err, sql.ErrNoRows) {
+		fail(w, 404, "not found")
+		return
+	}
+	if err != nil {
+		fail(w, 500, "save failed")
+		return
+	}
+	s.kickPolicy(m.ID)
 	s.Store.Audit("admin", "machine."+state, m.ID, "success")
 	write(w, 200, m)
+}
+func (s *Server) machineConnected(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.channels[id] != nil
 }
 func (s *Server) machineDoctor(w http.ResponseWriter, r *http.Request) {
 	var m capacity.Machine
 	if s.Store.Read("machine", r.PathValue("id"), &m) != nil {
 		fail(w, 404, "not found")
+		return
+	}
+	if !s.machineConnected(m.ID) {
+		fail(w, 409, "machine is not connected")
 		return
 	}
 	id, e := capacity.Command(s.Store, m.ID, "doctor", nil)
@@ -915,15 +1054,8 @@ func (s *Server) poolPut(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, "save failed")
 		return
 	}
-	if !p.Enabled {
-		instances, _ := capacity.List(s.Store)
-		for _, v := range instances {
-			if v.Pool == id && capacity.Active(v.State) {
-				capacity.Command(s.Store, v.Machine, "drain", map[string]any{"instance": v.ID})
-			}
-		}
-	}
 	s.Store.Audit("admin", "pool.save", id, "success")
+	s.scheduleSoon()
 	write(w, 200, p)
 }
 func (s *Server) poolDelete(w http.ResponseWriter, r *http.Request) {
@@ -946,6 +1078,7 @@ func (s *Server) poolDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	s.Store.Delete("pool", r.PathValue("id"))
 	s.Store.Audit("admin", "pool.delete", r.PathValue("id"), "success")
+	s.scheduleSoon()
 	write(w, 200, map[string]any{"ok": true})
 }
 func (s *Server) instanceDrain(w http.ResponseWriter, r *http.Request) {

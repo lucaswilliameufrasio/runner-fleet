@@ -1,7 +1,11 @@
 package server
 
 import (
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"github.com/gorilla/websocket"
 	"net/http"
 	"runnerfleet/internal/capacity"
@@ -22,26 +26,14 @@ func (s *Server) AgentHandler() http.Handler {
 	return m
 }
 func (s *Server) channel(w http.ResponseWriter, r *http.Request) {
-	if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
-		fail(w, 403, "mTLS required")
-		return
-	}
-	cert := r.TLS.PeerCertificates[0]
-	id := cert.Subject.CommonName
-	var m capacity.Machine
-	if s.Store.Read("machine", id, &m) != nil || m.State == "revoked" {
-		fail(w, 403, "machine revoked or unknown")
-		return
-	}
-	allowed := false
-	for _, serial := range m.Serials {
-		if serial == cert.SerialNumber.String() {
-			allowed = true
+	id := ""
+	if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+		admitted, err := s.admit(r.TLS.PeerCertificates[0])
+		if err != nil {
+			fail(w, 403, err.Error())
+			return
 		}
-	}
-	if !allowed {
-		fail(w, 403, "certificate not registered")
-		return
+		id = admitted
 	}
 	up := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return r.Header.Get("Origin") == "" }}
 	conn, e := up.Upgrade(w, r, nil)
@@ -49,17 +41,30 @@ func (s *Server) channel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	conn.SetReadLimit(512 << 10)
+	if id == "" {
+		admitted, err := s.authenticateProxied(conn)
+		if err != nil {
+			conn.Close()
+			return
+		}
+		id = admitted
+	}
+	kick := make(chan struct{}, 1)
 	s.mu.Lock()
 	if old := s.channels[id]; old != nil {
 		old.Close()
 	}
 	s.channels[id] = conn
+	s.kicks[id] = kick
 	s.mu.Unlock()
 	defer func() {
 		conn.Close()
 		s.mu.Lock()
 		if s.channels[id] == conn {
 			delete(s.channels, id)
+		}
+		if s.kicks[id] == kick {
+			delete(s.kicks, id)
 		}
 		s.mu.Unlock()
 	}()
@@ -85,10 +90,15 @@ func (s *Server) channel(w http.ResponseWriter, r *http.Request) {
 	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
 	sent := map[string]int64{}
+	var m capacity.Machine
 	for {
 		select {
 		case <-done:
 			return
+		case <-kick:
+			if s.sendPolicy(conn, id) != nil {
+				return
+			}
 		case v := <-incoming:
 			if s.Store.Read("machine", id, &m) != nil || m.State == "revoked" {
 				return
@@ -105,34 +115,40 @@ func (s *Server) channel(w http.ResponseWriter, r *http.Request) {
 				if json.Unmarshal(v.Data, &data) != nil {
 					return
 				}
-				m.LastSeen = time.Now().Unix()
-				m.Doctor = data.Doctor
-				m.Telemetry = data.Telemetry
-				idle := true
-				for _, instance := range data.Instances {
-					if instance.State == "busy" || instance.State == "provisioning" || instance.State == "cleaning" {
-						idle = false
-						break
+				updated, err := s.updateMachine(id, func(m *capacity.Machine) error {
+					if m.State == "revoked" {
+						return errStopChannel
 					}
-				}
-				if idle {
-					if m.IdleSince == 0 {
-						m.IdleSince = m.LastSeen
+					m.LastSeen = time.Now().Unix()
+					m.Doctor = data.Doctor
+					m.Telemetry = data.Telemetry
+					idle := true
+					for _, instance := range data.Instances {
+						if instance.State == "busy" || instance.State == "provisioning" || instance.State == "cleaning" {
+							idle = false
+							break
+						}
 					}
-				} else {
-					m.IdleSince = 0
+					if idle {
+						if m.IdleSince == 0 {
+							m.IdleSince = m.LastSeen
+						}
+					} else {
+						m.IdleSince = 0
+					}
+					if data.InterruptingAt > 0 {
+						m.InterruptingAt = data.InterruptingAt
+						m.State = "draining"
+					} else if !preserveMachineState(m.State) {
+						m.State = "online"
+					}
+					return nil
+				})
+				if err != nil {
+					return
 				}
 				if data.InterruptingAt > 0 {
-					m.InterruptingAt = data.InterruptingAt
-					m.State = "draining"
-					s.alert("spot-interruption:"+id, "Interrupção Spot anunciada", m.Name)
-				} else if m.State != "draining" && m.State != "revoked" && m.State != "terminated" && m.State != "terminating" {
-					m.State = "online"
-				}
-				s.Store.Put("machine", id, m)
-				s.Store.Read("machine", id, &m)
-				if m.State == "revoked" {
-					return
+					s.alert("spot-interruption:"+id, "Interrupção Spot anunciada", updated.Name)
 				}
 				for _, v := range data.Instances {
 					current, e := capacity.Get(s.Store, v.ID)
@@ -160,7 +176,7 @@ func (s *Server) channel(w http.ResponseWriter, r *http.Request) {
 						s.Store.Put("agentlog", instance, map[string]any{"id": instance, "machine": id, "log": log, "observed_at": time.Now().Unix()})
 					}
 				}
-				if conn.WriteJSON(map[string]any{"type": "policy", "data": m}) != nil {
+				if s.sendPolicy(conn, id) != nil {
 					return
 				}
 				retired := []string{}
@@ -198,11 +214,18 @@ func (s *Server) channel(w http.ResponseWriter, r *http.Request) {
 				if e != nil {
 					return
 				}
-				m.Serials = append(m.Serials, serial)
-				if len(m.Serials) > 2 {
-					m.Serials = m.Serials[len(m.Serials)-2:]
+				if _, err := s.updateMachine(id, func(m *capacity.Machine) error {
+					if m.State == "revoked" {
+						return errStopChannel
+					}
+					m.Serials = append(m.Serials, serial)
+					if len(m.Serials) > 2 {
+						m.Serials = m.Serials[len(m.Serials)-2:]
+					}
+					return nil
+				}); err != nil {
+					return
 				}
-				s.Store.Put("machine", id, m)
 				if conn.WriteJSON(map[string]any{"type": "certificate", "data": map[string]any{"cert": cert}}) != nil {
 					return
 				}
@@ -241,7 +264,7 @@ func (s *Server) channel(w http.ResponseWriter, r *http.Request) {
 				}
 				var data any
 				json.Unmarshal([]byte(c.Data), &data)
-				if c.Kind == "start" {
+				if c.Kind == "start" || c.Kind == "gitea-register" {
 					v, _ := data.(map[string]any)
 					raw, e := security.Open(s.Key, text(v["encrypted"]))
 					if e != nil {
@@ -256,6 +279,74 @@ func (s *Server) channel(w http.ResponseWriter, r *http.Request) {
 				sent[c.ID] = time.Now().Unix()
 			}
 		}
+	}
+}
+
+func (s *Server) sendPolicy(conn *websocket.Conn, id string) error {
+	var current capacity.Machine
+	if err := s.Store.Read("machine", id, &current); err != nil {
+		return err
+	}
+	if current.State == "revoked" {
+		return errStopChannel
+	}
+	conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	return conn.WriteJSON(map[string]any{"type": "policy", "data": current})
+}
+
+func (s *Server) admit(cert *x509.Certificate) (string, error) {
+	id := cert.Subject.CommonName
+	var m capacity.Machine
+	if s.Store.Read("machine", id, &m) != nil || m.State == "revoked" {
+		return "", errors.New("machine revoked or unknown")
+	}
+	allowed := false
+	for _, serial := range m.Serials {
+		if serial == cert.SerialNumber.String() {
+			allowed = true
+		}
+	}
+	if !allowed {
+		return "", errors.New("certificate not registered")
+	}
+	return id, nil
+}
+
+func (s *Server) authenticateProxied(conn *websocket.Conn) (string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	nonce := base64.RawURLEncoding.EncodeToString(buf)
+	conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	if err := conn.WriteJSON(map[string]any{"type": "challenge", "data": map[string]any{"nonce": nonce}}); err != nil {
+		return "", err
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		conn.SetReadDeadline(deadline)
+		var v message
+		if err := conn.ReadJSON(&v); err != nil {
+			return "", err
+		}
+		if v.Type != "auth" {
+			continue
+		}
+		var body struct {
+			Cert      string `json:"cert"`
+			Signature string `json:"signature"`
+		}
+		if json.Unmarshal(v.Data, &body) != nil {
+			return "", errors.New("invalid proof")
+		}
+		cert, err := security.ParseAgentCert(s.CA.Cert, body.Cert)
+		if err != nil {
+			return "", err
+		}
+		if err = security.VerifyAgentAuth(cert, nonce, body.Signature); err != nil {
+			return "", err
+		}
+		return s.admit(cert)
 	}
 }
 

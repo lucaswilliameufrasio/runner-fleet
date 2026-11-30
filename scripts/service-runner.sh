@@ -240,6 +240,74 @@ runner_arch() {
   esac
 }
 
+gitea_arch() {
+  machine=$(uname -m)
+  case "$machine" in
+    x86_64)
+      printf '%s\n' amd64
+      ;;
+    aarch64)
+      printf '%s\n' arm64
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+gitea_url_ok() {
+  case "$1" in
+    https://*) ;;
+    *)
+      return 1
+      ;;
+  esac
+  rest=${1#https://}
+  case "$rest" in
+    ''|*@*|*'?'*|*'#'*|*[[:space:]]*|*[!A-Za-z0-9._:/-]*)
+      return 1
+      ;;
+  esac
+  host=${rest%%/*}
+  case "$host" in
+    ''|.*|*.|*..*|*'..'*)
+      return 1
+      ;;
+  esac
+  return 0
+}
+
+gitea_labels_ok() {
+  (
+    set -f
+    IFS=,
+    # Intentional split on commas. Globbing is disabled.
+    # shellcheck disable=SC2086
+    set -- $1
+    if [ "$#" -eq 0 ]; then
+      exit 1
+    fi
+    for label in "$@"; do
+      case "$label" in
+        *:host) ;;
+        *)
+          exit 1
+          ;;
+      esac
+      name=${label%:host}
+      case "$name" in
+        ''|-*|*[!A-Za-z0-9._-]*)
+          exit 1
+          ;;
+      esac
+      if [ "${#name}" -gt 64 ]; then
+        exit 1
+      fi
+    done
+    exit 0
+  )
+}
+
 nologin_shell() {
   for candidate in /usr/sbin/nologin /usr/bin/nologin /sbin/nologin /bin/false; do
     if [ -x "$candidate" ]; then
@@ -340,7 +408,7 @@ read_unit() {
   fi
   unit=$(head -n 1 "$1/.service" | tr -d '\r')
   case "$unit" in
-    actions.runner.*.service) ;;
+    actions.runner.*.service|gitea-runner-*.service) ;;
     *)
       return 1
       ;;
@@ -498,6 +566,111 @@ install_runner() {
   write_status "$req_id" ready "$unit" "$busy" ""
 }
 
+install_gitea() {
+  if ! valid_id "$req_id" || ! gitea_url_ok "$req_url" || ! token_ok "$req_token" || ! name_ok "$req_name" || ! gitea_labels_ok "$req_labels" || ! version_ok "$req_version" || ! hex64 "$req_sha"; then
+    clear_secret
+    write_status "$req_id" error "" no "invalid request" || true
+    return 1
+  fi
+  archive_arch=$(gitea_arch) || {
+    clear_secret
+    write_status "$req_id" error "" no "unsupported architecture" || true
+    return 1
+  }
+  if ! ensure_runner_user; then
+    clear_secret
+    write_status "$req_id" error "" no "runner user rejected" || true
+    return 1
+  fi
+  if ! write_status "$req_id" installing "" no ""; then
+    clear_secret
+    return 1
+  fi
+  runner_dir="$RUNNER_HOME/runners/$req_id"
+  if ! install -d -m 0750 -o "$RUNNER_USER" -g "$RUNNER_USER" "$runner_dir"; then
+    clear_secret
+    write_status "$req_id" error "" no "runner configuration failed" || true
+    return 1
+  fi
+  download_url="https://dl.gitea.com/gitea-runner/${req_version}/gitea-runner-${req_version}-linux-${archive_arch}"
+  if ! curl -fsS --proto '=https' --tlsv1.2 --max-time 180 --max-filesize 80000000 -o "$runner_dir/gitea-runner" "$download_url"; then
+    clear_secret
+    write_status "$req_id" error "" no "runner download failed" || true
+    return 1
+  fi
+  if ! printf '%s  %s\n' "$req_sha" "$runner_dir/gitea-runner" | sha256sum -c - >/dev/null 2>&1; then
+    clear_secret
+    write_status "$req_id" error "" no "runner checksum mismatch" || true
+    return 1
+  fi
+  if ! chown "$RUNNER_USER:$RUNNER_USER" "$runner_dir/gitea-runner" || ! chmod 0750 "$runner_dir/gitea-runner"; then
+    clear_secret
+    write_status "$req_id" error "" no "runner configuration failed" || true
+    return 1
+  fi
+  token_file="$runner_dir/.registration-token"
+  if ! printf '%s' "$req_token" > "$token_file"; then
+    clear_secret
+    write_status "$req_id" error "" no "runner configuration failed" || true
+    return 1
+  fi
+  if ! chown "$RUNNER_USER:$RUNNER_USER" "$token_file" || ! chmod 0400 "$token_file"; then
+    rm -f "$token_file"
+    clear_secret
+    write_status "$req_id" error "" no "runner configuration failed" || true
+    return 1
+  fi
+  clear_secret
+  if ! (
+    cd "$runner_dir" && runuser -u "$RUNNER_USER" -- env -i \
+      PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+      HOME="$RUNNER_HOME" \
+      ./gitea-runner register --no-interactive \
+      --instance "$req_url" \
+      --token-file "$token_file" \
+      --name "$req_name" \
+      --labels "$req_labels"
+  ) >/dev/null 2>&1; then
+    rm -f "$token_file"
+    write_status "$req_id" error "" no "runner configuration failed" || true
+    return 1
+  fi
+  rm -f "$token_file"
+  unit="gitea-runner-${req_id}.service"
+  if ! printf '%s\n' "$unit" > "$runner_dir/.service"; then
+    write_status "$req_id" error "" no "runner configuration failed" || true
+    return 1
+  fi
+  if ! cat > "/etc/systemd/system/$unit" <<EOF
+# runner-fleet
+[Unit]
+Description=Runner Fleet Gitea runner
+After=network-online.target
+
+[Service]
+Type=simple
+User=$RUNNER_USER
+Group=$RUNNER_USER
+WorkingDirectory=$runner_dir
+ExecStart=$runner_dir/gitea-runner daemon
+NoNewPrivileges=true
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  then
+    write_status "$req_id" error "$unit" no "runner configuration failed" || true
+    return 1
+  fi
+  if ! systemctl daemon-reload || ! systemctl enable --now "$unit"; then
+    write_status "$req_id" error "$unit" no "runner configuration failed" || true
+    return 1
+  fi
+  write_status "$req_id" ready "$unit" no ""
+}
+
 remove_runner() {
   if ! valid_id "$req_id"; then
     return 1
@@ -509,6 +682,11 @@ remove_runner() {
       systemctl stop "$unit" || true
       systemctl disable "$unit" || true
       rm -rf "/etc/systemd/system/${unit}.d"
+      case "$unit" in
+        gitea-runner-*.service)
+          rm -f "/etc/systemd/system/$unit"
+          ;;
+      esac
     fi
     if [ -x "$runner_dir/svc.sh" ]; then
       ( cd "$runner_dir" && ./svc.sh stop ) >/dev/null 2>&1 || true
@@ -563,6 +741,9 @@ handle_request() {
   case "$action" in
     install)
       install_runner
+      ;;
+    gitea)
+      install_gitea
       ;;
     remove)
       clear_secret

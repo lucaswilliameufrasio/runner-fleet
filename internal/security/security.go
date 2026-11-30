@@ -180,6 +180,72 @@ func LoadCA(dir string) (*CA, error) {
 	c, _ := x509.ParseCertificate(der)
 	return &CA{c, k, b}, nil
 }
+
+const agentAuthLabel = "runner-fleet-agent-auth\n"
+
+func AgentAuthDigest(nonce string) []byte {
+	sum := sha256.Sum256([]byte(agentAuthLabel + nonce))
+	return sum[:]
+}
+
+func SignAgentAuth(key *ecdsa.PrivateKey, nonce string) (string, error) {
+	if key == nil || nonce == "" || len(nonce) > 128 {
+		return "", errors.New("invalid challenge")
+	}
+	sig, err := ecdsa.SignASN1(rand.Reader, key, AgentAuthDigest(nonce))
+	if err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(sig), nil
+}
+
+func VerifyAgentAuth(cert *x509.Certificate, nonce, signature string) error {
+	if cert == nil || nonce == "" || len(nonce) > 128 || signature == "" || len(signature) > 200 {
+		return errors.New("invalid proof")
+	}
+	pub, ok := cert.PublicKey.(*ecdsa.PublicKey)
+	if !ok || pub.Curve != elliptic.P256() {
+		return errors.New("P-256 required")
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(signature)
+	if err != nil {
+		return errors.New("invalid proof")
+	}
+	if !ecdsa.VerifyASN1(pub, AgentAuthDigest(nonce), raw) {
+		return errors.New("invalid proof")
+	}
+	return nil
+}
+
+func ParseAgentCert(ca *x509.Certificate, pemText string) (*x509.Certificate, error) {
+	if ca == nil || pemText == "" || len(pemText) > 8192 {
+		return nil, errors.New("invalid certificate")
+	}
+	block, _ := pem.Decode([]byte(pemText))
+	if block == nil {
+		return nil, errors.New("invalid certificate")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, errors.New("invalid certificate")
+	}
+	if err = cert.CheckSignatureFrom(ca); err != nil {
+		return nil, errors.New("invalid certificate")
+	}
+	now := time.Now()
+	if now.Before(cert.NotBefore) || now.After(cert.NotAfter) {
+		return nil, errors.New("invalid certificate")
+	}
+	pub, ok := cert.PublicKey.(*ecdsa.PublicKey)
+	if !ok || pub.Curve != elliptic.P256() {
+		return nil, errors.New("P-256 required")
+	}
+	if cert.Subject.CommonName == "" {
+		return nil, errors.New("invalid certificate")
+	}
+	return cert, nil
+}
+
 func (c *CA) Issue(csrPEM, id string) (string, string, error) {
 	p, _ := pem.Decode([]byte(csrPEM))
 	if p == nil {

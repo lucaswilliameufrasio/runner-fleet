@@ -326,6 +326,7 @@ func (s *Server) migration(w http.ResponseWriter, r *http.Request) {
 		Labels   []string `json:"labels"`
 		SHA      string   `json:"sha"`
 		CreatePR bool     `json:"create_pr"`
+		Route    string   `json:"route"`
 	}
 	if !decode(w, r, &v) {
 		return
@@ -339,11 +340,27 @@ func (s *Server) migration(w http.ResponseWriter, r *http.Request) {
 		fail(w, 409, "snapshot SHA changed")
 		return
 	}
-	if len(v.Labels) == 0 || !capacity.Match(v.Labels, []string{"self-hosted"}) {
-		fail(w, 400, "explicit self-hosted label required")
-		return
+	var patched string
+	var e error
+	routeMode := v.Route != ""
+	if routeMode {
+		var route storedRoute
+		if s.Store.Read("route", v.Route, &route) != nil {
+			fail(w, 404, "route not found")
+			return
+		}
+		if e = discovery.ValidateStops(route.Stops); e != nil {
+			fail(w, 400, e.Error())
+			return
+		}
+		patched, e = discovery.Attach(text(snap["content"]), v.Job, s.routeURL(route.Token))
+	} else {
+		if len(v.Labels) == 0 || !capacity.Match(v.Labels, []string{"self-hosted"}) {
+			fail(w, 400, "explicit self-hosted label required")
+			return
+		}
+		patched, e = discovery.Patch(text(snap["content"]), v.Job, v.Labels)
 	}
-	patched, e := discovery.Patch(text(snap["content"]), v.Job, v.Labels)
 	if e != nil {
 		fail(w, 400, e.Error())
 		return
@@ -378,12 +395,20 @@ func (s *Server) migration(w http.ResponseWriter, r *http.Request) {
 		fail(w, 502, e.Error())
 		return
 	}
-	if e = c.Do(r.Context(), installation, "PUT", "/repos/"+repo+"/contents/"+path, map[string]any{"message": "ci: route approved job to self-hosted runners", "content": base64.StdEncoding.EncodeToString([]byte(patched)), "sha": v.SHA, "branch": branch}, nil); e != nil {
+	message := "ci: route approved job to self-hosted runners"
+	title := "ci: migrate " + v.Job + " to self-hosted runners"
+	body := "Changes only the reviewed runs-on destination. Validate a canary run before merging. Revert this commit to restore the prior destination."
+	if routeMode {
+		message = "ci: choose the runner at job time"
+		title = "ci: choose " + v.Job + " at job time"
+		body = "Adds the fleet selector job and points runs-on at its output. The panel order chooses an online machine first and the hosted label when every machine in that order is offline. Later changes to the order do not need another pull request. Revert this commit to restore the prior destination."
+	}
+	if e = c.Do(r.Context(), installation, "PUT", "/repos/"+repo+"/contents/"+path, map[string]any{"message": message, "content": base64.StdEncoding.EncodeToString([]byte(patched)), "sha": v.SHA, "branch": branch}, nil); e != nil {
 		fail(w, 502, e.Error()+"; branch retained: "+branch)
 		return
 	}
 	var pr map[string]any
-	e = c.Do(r.Context(), installation, "POST", "/repos/"+repo+"/pulls", map[string]any{"title": "ci: migrate " + v.Job + " to self-hosted runners", "head": branch, "base": ref, "body": "Changes only the reviewed runs-on destination. Validate a canary run before merging. Revert this commit to restore the prior destination."}, &pr)
+	e = c.Do(r.Context(), installation, "POST", "/repos/"+repo+"/pulls", map[string]any{"title": title, "head": branch, "base": ref, "body": body}, &pr)
 	if e != nil {
 		fail(w, 502, e.Error()+"; branch retained: "+branch)
 		return

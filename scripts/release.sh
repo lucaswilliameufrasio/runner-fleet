@@ -14,7 +14,7 @@ unset RF_SIGNING_KEY
 umask "$old_umask"
 root=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
 cd "$root"
-(cd web && corepack pnpm install --frozen-lockfile && corepack pnpm run check && corepack pnpm run build)
+(cd web && pnpm install --frozen-lockfile && pnpm run check && pnpm run build)
 mkdir -p dist web/build/downloads
 for arch in amd64 arm64; do
  CGO_ENABLED=0 GOOS=linux GOARCH="$arch" "$GO" build -buildvcs=false -trimpath -ldflags='-s -w' -o "dist/runner-fleet-server-linux-$arch" ./cmd/server
@@ -23,5 +23,5 @@ done
 (cd dist && sha256sum runner-fleet-*-linux-* > SHA256SUMS)
 openssl pkey -in "$key_file" -pubout -out dist/release-public.pem
 openssl pkeyutl -sign -inkey "$key_file" -rawin -in dist/SHA256SUMS -out dist/SHA256SUMS.sig
-cp dist/runner-fleet-agent-linux-* dist/SHA256SUMS dist/SHA256SUMS.sig dist/release-public.pem scripts/install.sh scripts/setup-rootless-docker.sh web/build/downloads/
+cp dist/runner-fleet-agent-linux-* dist/SHA256SUMS dist/SHA256SUMS.sig dist/release-public.pem scripts/install.sh scripts/setup-rootless-docker.sh scripts/uninstall.sh web/build/downloads/
 printf 'Release prepared. Publish web/build and dist together; do not distribute the signing private key.\n'

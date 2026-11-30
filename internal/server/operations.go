@@ -29,9 +29,17 @@ func (s *Server) Start(ctx context.Context) {
 				s.reconcile(ctx)
 				s.schedule(ctx)
 				s.maintenance(ctx)
+			case <-s.scheduleKick:
+				s.schedule(ctx)
 			}
 		}
 	}()
+}
+func (s *Server) scheduleSoon() {
+	select {
+	case s.scheduleKick <- struct{}{}:
+	default:
+	}
 }
 func (s *Server) worker(ctx context.Context) {
 	t := time.NewTicker(time.Second)
@@ -290,8 +298,16 @@ func (s *Server) reconcile(ctx context.Context) {
 					capacity.Command(s.Store, m.ID, "drain", map[string]any{"instance": v.ID})
 				}
 			}
-			m.State = "offline"
-			s.Store.Put("machine", m.ID, m)
+			_, _ = s.updateMachine(m.ID, func(current *capacity.Machine) error {
+				if current.State == "revoked" || current.State == "terminated" || current.State == "terminating" {
+					return errLeaveMachine
+				}
+				if time.Now().Unix()-current.LastSeen <= 60 || current.State == "draining" || current.State == "enrolling" {
+					return errLeaveMachine
+				}
+				current.State = "offline"
+				return nil
+			})
 		}
 	}
 	a, _ := capacity.List(s.Store)

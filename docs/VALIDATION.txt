@@ -23,3 +23,28 @@ corepack pnpm run check: 0 errors and 0 warnings.
 corepack pnpm run build wrote web/build. Signed downloads were restored. web/build/downloads/install.sh matches scripts/install.sh.
 
 No GitHub, Docker, VPS, or browser canary was run for this change.
+
+## 2026-11-22 — job-time destination order
+
+go test ./... -count=1 passed.
+go test -race -count=1 ./... passed.
+go vet ./... passed.
+corepack pnpm run check: 0 errors and 0 warnings.
+corepack pnpm run build wrote web/build.
+The active Node 26.13.0 has no corepack. These pnpm commands used corepack from Node 24.22.1 and the packageManager pin pnpm 12.15.0.
+
+No GitHub workflow, runner registration, or browser click-through was run for this change.
+
+## 2026-11-22 — pasted workflow preview and Node 26 pin
+
+The panel toolchain is Node 26.13.1 and pnpm 12.22.0. Node 26 does not ship corepack.
+go test ./... -count=1 passed.
+go test -race -count=1 ./... passed.
+go vet ./... passed.
+pnpm install --frozen-lockfile, pnpm run check, and pnpm run build passed under those pins.
+The Docker image was not rebuilt. No browser click-through was run.
+
+## 2026-11-22 — pnpm without Corepack
+
+The web image copies the pnpm 12.22.0 standalone binary from ghcr.io/pnpm/pnpm:12.22.0. It does not install Corepack.
+The Docker image was not rebuilt.
