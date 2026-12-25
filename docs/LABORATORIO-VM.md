@@ -1329,7 +1329,7 @@ com o enlace já desligado. A janela não é zero e o valor varia entre
 execuções.
 
 A VM usou a imagem Ubuntu 24.04 já conferida. O guest resolveu
-`cicleta.lucaswilliameufrasio.com` por DNS direto em `1.1.1.1`, concluiu TLS
+um domínio público do autor por DNS direto em `1.1.1.1`, concluiu TLS
 com o armazenamento de CAs da imagem e recebeu resposta HTTP. O probe não
 segue redirecionamento nem consulta OCSP. Em seguida registrou negação para
 `10.1.0.1`, `172.16.0.1`, `192.168.1.1`, `169.254.1.1`, `100.64.0.1`, o

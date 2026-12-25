@@ -31,7 +31,7 @@ spec.loader.exec_module(slot_module)
 IP = policy.IP
 NFT = "/usr/sbin/nft"
 ENV = policy.ENV
-DOMAIN = "cicleta.lucaswilliameufrasio.com"
+DOMAIN = "example.com"
 IFF_TAP = 0x0002
 IFF_NO_PI = 0x1000
 TUNSETIFF = 0x400454CA
